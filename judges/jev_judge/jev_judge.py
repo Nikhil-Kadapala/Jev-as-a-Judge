@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""
+JevJudge: leaderboard-only judge that scores each response with TypeSafe's Jev.
+
+Scores how relevant and useful a response is to its request (see rubric.py). Jev is called
+through the TypeSafe SDK, built from the injected `llm_config` (OPENAI_BASE_URL / OPENAI_API_KEY /
+OPENAI_MODEL), so the endpoint and key are never hardcoded.
+"""
+
+import asyncio
+import hashlib
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from autojudge_base import (
+    Leaderboard,
+    LeaderboardBuilder,
+    LeaderboardSpec,
+    LlmConfigProtocol,
+    MeasureSpec,
+    NuggetBanksProtocol,
+    Qrels,
+    Report,
+    Request,
+)
+from tqdm import tqdm
+from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+
+from .rubric import (
+    build_questions,
+    build_state,
+    combine,
+    empty_measures,
+    request_needs,
+)
+
+JEV_SPEC = LeaderboardSpec(measures=(
+    MeasureSpec("JEV_RELEVANCE", description="How directly the response answers what the request "
+                "asks for, from Jev's 4-level relevance score scaled to 0.0-1.0 (higher is better)"),
+    MeasureSpec("JEV_USEFULNESS", description="How much specific, substantive information the "
+                "response gives, from Jev's 4-level usefulness score scaled to 0.0-1.0 (higher is better)"),
+    MeasureSpec("JEV_COVERAGE", description="Mean Jev probability that the response addresses each "
+                "sentence of the request's problem statement, 0.0-1.0 (higher is better)"),
+    MeasureSpec("JEV_OVERALL", description="Weighted mean of relevance, usefulness and coverage "
+                "(weights are the judge settings w_relevance, w_usefulness, w_coverage), 0.0-1.0; "
+                "empty responses score 0.0 (higher is better)"),
+))
+
+# A job is (cache key, state, questions); its result is the raw answers rubric.combine consumes.
+_Job = Tuple[str, Dict[str, Any], Dict[str, Any]]
+
+
+class JevJudge:
+    """
+    Implements LeaderboardJudgeProtocol. Configure in workflow.yml:
+        judge_class: "judges.jev_judge.jev_judge:JevJudge"
+    """
+
+    def judge(
+        self,
+        rag_responses: Iterable[Report],
+        rag_topics: Sequence[Request],
+        llm_config: LlmConfigProtocol,
+        nugget_banks: Optional[NuggetBanksProtocol] = None,
+        qrels: Optional[Qrels] = None,
+        # Standard output path settings (auto-filled by judge_runner)
+        filebase: str = "default",
+        outdir: Path = Path("."),
+        w_relevance: float = 0.4,
+        w_usefulness: float = 0.3,
+        w_coverage: float = 0.3,
+        max_needs: int = 8,
+        max_concurrency: int = 32,
+        max_response_chars: int = 60000,
+        **kwargs: Any,
+    ) -> Leaderboard:
+        weights = {"relevance": w_relevance, "usefulness": w_usefulness, "coverage": w_coverage}
+        if min(weights.values()) < 0 or sum(weights.values()) <= 0:
+            raise ValueError(f"judge weights must be non-negative and not all zero, got {weights}")
+
+        # Topic files can list a request twice (e.g. one per collection); the first wins.
+        topics: Dict[str, Request] = {}
+        for topic in rag_topics:
+            topics.setdefault(topic.request_id, topic)
+        expected_topic_ids: List[str] = list(topics)
+
+        # Sort so states (and cache keys) are identical across runs
+        reports = sorted(rag_responses, key=lambda r: (r.metadata.run_id, r.metadata.topic_id))
+
+        builder = LeaderboardBuilder(JEV_SPEC)
+        jobs: List[_Job] = []
+        job_for: List[Tuple[str, str, int]] = []   # (run_id, topic_id, index into jobs)
+        skipped = 0
+        for report in reports:
+            run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
+            topic = topics.get(topic_id)
+            if topic is None:
+                skipped += 1
+                continue
+            text = " ".join(s.text for s in report.responses if s.text).strip()
+            if not text:
+                # Empty report: bottom grade, never drop the topic
+                builder.add(run_id=run_id, topic_id=topic_id, values=empty_measures())
+                continue
+            needs = request_needs(topic.problem_statement, topic.title, topic.background, max_needs)
+            state = build_state(topic.title, topic.background, topic.problem_statement,
+                                text[:max_response_chars])
+            questions = build_questions(needs)
+            key = _cache_key(llm_config.model, state, questions)
+            job_for.append((run_id, topic_id, len(jobs)))
+            jobs.append((key, state, questions))
+        if skipped:
+            print(f"[JevJudge] skipped {skipped} report(s) whose topic is not in the topics file",
+                  file=sys.stderr)
+
+        results = asyncio.run(_ask_jev(jobs, llm_config, max_concurrency)) if jobs else []
+        for run_id, topic_id, i in job_for:
+            builder.add(run_id=run_id, topic_id=topic_id, values=combine(results[i], weights))
+
+        return builder.build(expected_topic_ids=expected_topic_ids, on_missing="fix_aggregate")
+
+
+def _api_root(base_url: Optional[str]) -> Optional[str]:
+    """The SDK appends /v1/systemone itself, so accept a base URL given as the bare root, with
+    /v1, or as the full endpoint URL."""
+    url = (base_url or "").rstrip("/")
+    for suffix in ("/v1/systemone", "/v1"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+            break
+    return url or None
+
+
+def _cache_key(model: Optional[str], state: Mapping[str, Any], questions: Mapping[str, Any]) -> str:
+    """Keyed on the model and the question content, never the endpoint, so a cache seeded against
+    one endpoint replays against another."""
+    qs = {k: q.model_dump(mode="json") if hasattr(q, "model_dump") else repr(q)
+          for k, q in questions.items()}
+    blob = json.dumps({"model": model, "state": state, "questions": qs},
+                      sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _cache_path(llm_config: LlmConfigProtocol, key: str) -> Optional[Path]:
+    return Path(llm_config.cache_dir) / "jev" / f"{key}.json" if llm_config.cache_dir else None
+
+
+async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
+                   max_concurrency: int) -> List[Dict[str, Any]]:
+    results: List[Optional[Dict[str, Any]]] = [None] * len(jobs)
+    pending: List[int] = []
+    for i, (key, _, _) in enumerate(jobs):
+        path = _cache_path(llm_config, key)
+        if path is not None and path.exists():
+            results[i] = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            pending.append(i)
+
+    failures: Counter = Counter()
+    if pending:
+        semaphore = asyncio.Semaphore(max_concurrency)
+        progress = tqdm(total=len(pending), desc="Jev", unit="resp")
+        async with AsyncTypeSafeClient(
+            api_key=llm_config.api_key or None,
+            model=llm_config.model,
+            base_url=_api_root(llm_config.base_url),
+            retry=RetryPolicy(max_retries=5, timeout=60.0),
+        ) as client:
+
+            async def one(i: int) -> None:
+                key, state, questions = jobs[i]
+                try:
+                    async with semaphore:
+                        response = await client.system_one(state, questions)
+                    raw = {
+                        "relevance": response.scores["relevance"].score,
+                        "usefulness": response.scores["usefulness"].score,
+                        "needs": [response.nouls[q].noul for q in questions if q.startswith("need_")],
+                    }
+                except Exception as exc:  # report the type only: messages can echo the request
+                    failures[type(exc).__name__] += 1
+                    return
+                finally:
+                    progress.update(1)
+                results[i] = raw
+                path = _cache_path(llm_config, key)
+                if path is not None:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps(raw), encoding="utf-8")
+
+            await asyncio.gather(*(one(i) for i in pending))
+        progress.close()
+
+    if failures:
+        raise RuntimeError(
+            f"{sum(failures.values())} of {len(jobs)} Jev calls failed ({dict(failures)}). "
+            "Answers already received are cached; fix the endpoint/key and re-run to resume."
+        )
+    return [r for r in results if r is not None]
