@@ -182,6 +182,36 @@ def test_end_to_end_against_stub_jev_then_cache_replay(tmp_path, suffix):
         stub.shutdown()
 
 
+def test_topic_a_run_skipped_is_scored_as_empty(tmp_path):
+    first_report = json.loads((KIDDIE_RESPONSES / "run1.jsonl").read_text().splitlines()[0])
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "partial.jsonl").write_text(json.dumps(first_report) + "\n", encoding="utf-8")
+    answered = first_report["metadata"]["topic_id"]
+    run_id = first_report["metadata"]["run_id"]
+
+    stub = _StubJev()
+    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}",
+               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+             "--rag-responses", str(runs), "--rag-topics", str(KIDDIE_TOPICS),
+             "--limit-topics", "2", "--out-dir", str(tmp_path / "out")],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+        )
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "scored 1 missing run/topic report(s) as empty" in proc.stderr
+
+    overall = {k[1]: v for k, v in _leaderboard(tmp_path).items()
+               if k[0] == run_id and k[2] == "JEV_OVERALL" and k[1] != "all"}
+    assert len(overall) == 2, "the skipped topic must still have a row"
+    assert overall.pop(answered) > 0.5
+    assert list(overall.values()) == [0.0]
+
+
 def test_failed_jev_calls_fail_the_run_loudly(tmp_path):
     stub = _StubJev(fail=True)
     try:

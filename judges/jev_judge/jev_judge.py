@@ -13,7 +13,7 @@ import json
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from autojudge_base import (
     Leaderboard,
@@ -93,6 +93,8 @@ class JevJudge:
         builder = LeaderboardBuilder(JEV_SPEC)
         jobs: List[_Job] = []
         job_for: List[Tuple[str, str, int]] = []   # (run_id, topic_id, index into jobs)
+        scored: Set[Tuple[str, str]] = set()
+        run_ids: Set[str] = set()
         skipped = 0
         for report in reports:
             run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
@@ -100,6 +102,8 @@ class JevJudge:
             if topic is None:
                 skipped += 1
                 continue
+            run_ids.add(run_id)
+            scored.add((run_id, topic_id))
             text = " ".join(s.text for s in report.responses if s.text).strip()
             if not text:
                 # Empty report: bottom grade, never drop the topic
@@ -114,6 +118,16 @@ class JevJudge:
             jobs.append((key, state, questions))
         if skipped:
             print(f"[JevJudge] skipped {skipped} report(s) whose topic is not in the topics file",
+                  file=sys.stderr)
+
+        # A run that submitted nothing for a topic is scored like an empty report, so skipping a
+        # topic cannot lift its mean
+        missing = [(r, t) for r in sorted(run_ids) for t in expected_topic_ids
+                   if (r, t) not in scored]
+        for run_id, topic_id in missing:
+            builder.add(run_id=run_id, topic_id=topic_id, values=empty_measures())
+        if missing:
+            print(f"[JevJudge] scored {len(missing)} missing run/topic report(s) as empty",
                   file=sys.stderr)
 
         results = asyncio.run(_ask_jev(jobs, llm_config, max_concurrency)) if jobs else []
