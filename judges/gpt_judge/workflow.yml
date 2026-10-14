@@ -1,0 +1,44 @@
+# GptJudge workflow configuration
+# Leaderboard-only judge: relevance and usefulness of each response, graded 0-3 by a GPT model
+# behind any OpenAI-compatible endpoint (e.g. Vertex AI Model Garden's gpt-oss-120b-maas).
+# The endpoint, model and key come from OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY.
+
+judge_class: "judges.gpt_judge.gpt_judge:GptJudge"
+
+# Lifecycle flags
+create_nuggets: false
+create_qrels: false
+judge: true
+
+uses_llm: true
+
+settings:
+  filebase: "{_name}"
+
+judge_settings:
+  # Weights of the two grades in GPT_OVERALL (normalised, so they need not sum to 1)
+  w_relevance: 0.6
+  w_usefulness: 0.4
+  temperature: 0.0
+  max_tokens: 4096          # gpt-oss reasons before it answers; thinking tokens count against this
+  reasoning_effort: null    # low | medium | high, sent only when set (ignored by some endpoints)
+  json_mode: false          # send response_format=json_object (not every endpoint supports it)
+  max_concurrency: 16       # concurrent requests; lower it if the endpoint returns 429s
+  max_retries: 5            # SDK-level retries for 429/5xx/timeouts
+  timeout_s: 120.0
+  max_response_chars: 60000 # defensive cap on the response text sent to the model
+
+# Named configurations that override settings:
+#   auto-judge run --workflow workflow.yml --variant <name>
+variants:
+  base: {}
+  # Grade on relevance alone
+  relevance-only:
+    judge_settings:
+      w_relevance: 1.0
+      w_usefulness: 0.0
+  # Let the model think harder before grading
+  high-effort:
+    judge_settings:
+      reasoning_effort: "high"
+      max_tokens: 8192

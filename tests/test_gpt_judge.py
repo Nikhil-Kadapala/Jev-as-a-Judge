@@ -1,0 +1,228 @@
+"""Tests for the GptJudge grading logic and its OpenAI-compatible (Vertex AI) integration.
+
+The integration tests run `auto-judge run` against a local stub shaped like Vertex AI's OpenAI
+endpoint, which only answers at <base>/chat/completions with <base> ending in /endpoints/openapi,
+so they need no Google credentials.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from judges.gpt_judge.gpt_judge import (
+    GPT_SPEC,
+    build_messages,
+    cache_key,
+    combine,
+    empty_measures,
+    parse_grades,
+)
+
+REPO = Path(__file__).parent.parent
+WORKFLOW = REPO / "judges" / "gpt_judge" / "workflow.yml"
+KIDDIE_RESPONSES = REPO / "data" / "kiddie" / "runs" / "repgen"
+KIDDIE_TOPICS = REPO / "data" / "kiddie" / "topics" / "kiddie-topics.jsonl"
+
+VERTEX_PATH = "/v1/projects/test-project/locations/global/endpoints/openapi"
+MODEL = "openai/gpt-oss-120b-maas"
+
+
+# ---- pure helpers -----------------------------------------------------------------------------
+
+def test_parse_grades_plain_json():
+    assert parse_grades('{"relevance": 3, "usefulness": 1}') == {"relevance": 3, "usefulness": 1}
+
+
+def test_parse_grades_tolerates_prose_and_code_fences():
+    text = 'Here is my grade:\n```json\n{"relevance": 2, "usefulness": 2}\n```\nThanks.'
+    assert parse_grades(text) == {"relevance": 2, "usefulness": 2}
+
+
+def test_parse_grades_skips_objects_without_both_keys():
+    text = '{"note": "x"} then {"relevance": 1, "usefulness": 0}'
+    assert parse_grades(text) == {"relevance": 1, "usefulness": 0}
+
+
+@pytest.mark.parametrize("text", [
+    None, "", "no json here", "1",
+    '{"relevance": 4, "usefulness": 1}',      # out of range
+    '{"relevance": -1, "usefulness": 1}',
+    '{"relevance": 1.5, "usefulness": 1}',    # not an integer
+    '{"relevance": "high", "usefulness": 1}',
+    '{"relevance": true, "usefulness": 1}',   # bool is not a grade
+    '{"relevance": 2}',                       # missing key
+    '{"relevance": 2, "usefulness"',          # truncated
+])
+def test_parse_grades_rejects_bad_answers(text):
+    assert parse_grades(text) is None
+
+
+def test_combine_scales_and_weights():
+    values = combine({"relevance": 3, "usefulness": 0}, 0.6, 0.4)
+    assert values == {"GPT_RELEVANCE": 1.0, "GPT_USEFULNESS": 0.0, "GPT_OVERALL": pytest.approx(0.6)}
+
+
+def test_combine_normalises_weights_that_do_not_sum_to_one():
+    assert combine({"relevance": 3, "usefulness": 3}, 5.0, 5.0)["GPT_OVERALL"] == 1.0
+    assert combine({"relevance": 3, "usefulness": 0}, 1.0, 0.0)["GPT_OVERALL"] == 1.0
+
+
+def test_measures_are_declared_and_described():
+    assert {m.name for m in GPT_SPEC.measures} == set(empty_measures())
+    assert all(m.description for m in GPT_SPEC.measures)
+
+
+def test_build_messages_omits_empty_request_fields():
+    topic = SimpleNamespace(title="A title", background=None, problem_statement="  ")
+    messages = build_messages(topic, "the answer")
+    assert [m["role"] for m in messages] == ["system", "user"]
+    user = messages[1]["content"]
+    assert "Title: A title" in user and "the answer" in user
+    assert "Background" not in user and "Problem statement" not in user
+
+
+def test_cache_key_depends_on_model_prompt_and_params_only():
+    messages = [{"role": "user", "content": "hi"}]
+    params = {"temperature": 0.0, "max_tokens": 10}
+    key = cache_key("m", messages, params)
+    assert key == cache_key("m", list(messages), dict(params))
+    assert key != cache_key("other", messages, params)
+    assert key != cache_key("m", [{"role": "user", "content": "bye"}], params)
+    assert key != cache_key("m", messages, {**params, "max_tokens": 11})
+
+
+# ---- integration against a Vertex-shaped stub endpoint ----------------------------------------
+
+class _StubVertex:
+    """Answers POST <VERTEX_PATH>/chat/completions with `answer`; anything else is a 404."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.hits = 0
+        self.models = set()
+        self.auth_headers = set()
+        self.bodies = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if self.path != f"{VERTEX_PATH}/chat/completions":
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                request = json.loads(body)
+                outer.hits += 1
+                outer.models.add(request.get("model"))
+                outer.auth_headers.add(self.headers.get("Authorization"))
+                outer.bodies.append(request)
+                payload = json.dumps({
+                    "id": "stub", "object": "chat.completion", "created": 0,
+                    "model": request.get("model"),
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                                 "message": {"role": "assistant", "content": outer.answer}}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}{VERTEX_PATH}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def shutdown(self):
+        self.server.shutdown()
+
+
+def _run(stub, tmp_path, *extra, cache=True):
+    env = dict(os.environ, OPENAI_BASE_URL=stub.base_url, OPENAI_API_KEY="ya29.test-token",
+               OPENAI_MODEL=MODEL)
+    if cache:
+        env["CACHE_DIR"] = str(tmp_path / "cache")
+    else:
+        env.pop("CACHE_DIR", None)
+    return subprocess.run(
+        [sys.executable, "-m", "autojudge_base.cli", "run",
+         "--workflow", str(WORKFLOW),
+         "--rag-responses", str(KIDDIE_RESPONSES),
+         "--rag-topics", str(KIDDIE_TOPICS),
+         "--limit-topics", "1",
+         "--out-dir", str(tmp_path / "out"), *extra],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+    )
+
+
+def _eval_rows(tmp_path):
+    (eval_file,) = (tmp_path / "out").glob("*.eval.txt")
+    return [line.split() for line in eval_file.read_text().splitlines() if line.strip()]
+
+
+def test_run_hits_vertex_chat_completions_url_with_bearer_token(tmp_path):
+    stub = _StubVertex('{"relevance": 3, "usefulness": 2}')
+    try:
+        proc = _run(stub, tmp_path)
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert stub.hits > 0
+    assert stub.models == {MODEL}
+    assert stub.auth_headers == {"Bearer ya29.test-token"}
+    rows = _eval_rows(tmp_path)
+    per_topic = {m: float(v) for _, topic, m, v in rows if topic != "all"}
+    assert per_topic["GPT_RELEVANCE"] == 1.0
+    assert per_topic["GPT_USEFULNESS"] == pytest.approx(2 / 3)
+    assert per_topic["GPT_OVERALL"] == pytest.approx(0.6 * 1.0 + 0.4 * 2 / 3)
+
+
+def test_optional_request_parameters_are_sent_only_when_set(tmp_path):
+    stub = _StubVertex('{"relevance": 1, "usefulness": 1}')
+    try:
+        assert _run(stub, tmp_path / "a", cache=False).returncode == 0
+        plain = stub.bodies[0]
+        stub.bodies.clear()
+        assert _run(stub, tmp_path / "b", "-J", "reasoning_effort=high", "-J", "json_mode=true",
+                    cache=False).returncode == 0
+        tuned = stub.bodies[0]
+    finally:
+        stub.shutdown()
+    assert "reasoning_effort" not in plain and "response_format" not in plain
+    assert tuned["reasoning_effort"] == "high"
+    assert tuned["response_format"] == {"type": "json_object"}
+
+
+def test_second_run_is_served_from_the_cache(tmp_path):
+    stub = _StubVertex('{"relevance": 2, "usefulness": 2}')
+    try:
+        assert _run(stub, tmp_path).returncode == 0
+        first = stub.hits
+        assert first > 0
+        assert _run(stub, tmp_path).returncode == 0
+    finally:
+        stub.shutdown()
+    assert stub.hits == first
+
+
+def test_unparseable_answers_fail_loudly_without_echoing_them(tmp_path):
+    secret = "SECRET-MODEL-OUTPUT"
+    stub = _StubVertex(f"I refuse to grade. {secret}")
+    try:
+        proc = _run(stub, tmp_path)
+    finally:
+        stub.shutdown()
+    assert proc.returncode != 0
+    assert "UnparseableAnswer" in proc.stderr + proc.stdout
+    assert secret not in proc.stderr + proc.stdout
