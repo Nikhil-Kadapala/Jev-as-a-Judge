@@ -173,9 +173,8 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
         else:
             pending.append(i)
 
-    failures: Counter = Counter()
+    failures: Dict[int, str] = {}
     if pending:
-        semaphore = asyncio.Semaphore(max_concurrency)
         progress = tqdm(total=len(pending), desc="Jev", unit="resp")
         async with AsyncTypeSafeClient(
             api_key=llm_config.api_key or None,
@@ -184,7 +183,7 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
             retry=RetryPolicy(max_retries=5, timeout=60.0),
         ) as client:
 
-            async def one(i: int) -> None:
+            async def one(i: int, semaphore: asyncio.Semaphore, track: bool) -> None:
                 key, state, questions = jobs[i]
                 try:
                     async with semaphore:
@@ -194,23 +193,36 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                         "usefulness": response.scores["usefulness"].score,
                         "needs": [response.nouls[q].noul for q in questions if q.startswith("need_")],
                     }
-                except Exception as exc:  # report the type only: messages can echo the request
-                    failures[type(exc).__name__] += 1
+                except Exception as exc:
+                    failures[i] = _describe(exc)
                     return
                 finally:
-                    progress.update(1)
+                    if track:
+                        progress.update(1)
+                failures.pop(i, None)
                 results[i] = raw
                 path = _cache_path(llm_config, key)
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(raw), encoding="utf-8")
 
-            await asyncio.gather(*(one(i) for i in pending))
-        progress.close()
+            await asyncio.gather(*(one(i, asyncio.Semaphore(max_concurrency), True) for i in pending))
+            progress.close()
+            if failures:
+                # One more pass at low concurrency: a burst of requests can trip transient errors
+                # that the SDK's own retries did not outlast.
+                retry_semaphore = asyncio.Semaphore(4)
+                await asyncio.gather(*(one(i, retry_semaphore, False) for i in list(failures)))
 
     if failures:
         raise RuntimeError(
-            f"{sum(failures.values())} of {len(jobs)} Jev calls failed ({dict(failures)}). "
-            "Answers already received are cached; fix the endpoint/key and re-run to resume."
+            f"{len(failures)} of {len(jobs)} Jev calls failed ({dict(Counter(failures.values()))}). "
+            "Answers already received are cached; fix the cause and re-run to resume."
         )
     return [r for r in results if r is not None]
+
+
+def _describe(exc: Exception) -> str:
+    """Exception type and HTTP status only: the message can echo the request being judged."""
+    status = getattr(exc, "status", None)
+    return f"{type(exc).__name__} (HTTP {status})" if status else type(exc).__name__

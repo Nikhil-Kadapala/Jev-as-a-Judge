@@ -80,8 +80,9 @@ def test_empty_measures_are_bottom_grade():
 class _StubJev:
     """POST /v1/systemone: answers every Score with its top level and every Noul with 0.75."""
 
-    def __init__(self, fail: bool = False):
+    def __init__(self, fail: bool = False, flaky: bool = False):
         self.hits = 0
+        self.seen = set()
         self.paths = set()
         self.models = set()
         outer = self
@@ -92,6 +93,13 @@ class _StubJev:
                 outer.hits += 1
                 outer.paths.add(self.path)
                 outer.models.add(body.get("model"))
+                if flaky and json.dumps(body, sort_keys=True) not in outer.seen:
+                    # first attempt at each distinct request fails with a status the SDK does not retry
+                    outer.seen.add(json.dumps(body, sort_keys=True))
+                    self.send_response(422)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if fail:
                     self.send_response(401)
                     self.send_header("Content-Length", "0")
@@ -212,6 +220,17 @@ def test_topic_a_run_skipped_is_scored_as_empty(tmp_path):
     assert list(overall.values()) == [0.0]
 
 
+def test_transient_failures_are_retried_in_a_second_pass(tmp_path):
+    stub = _StubJev(flaky=True)
+    try:
+        proc = _run(stub, tmp_path)
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    overall = {k: v for k, v in _leaderboard(tmp_path).items() if k[2] == "JEV_OVERALL" and k[1] != "all"}
+    assert len(overall) == 4 * 2
+
+
 def test_failed_jev_calls_fail_the_run_loudly(tmp_path):
     stub = _StubJev(fail=True)
     try:
@@ -220,4 +239,5 @@ def test_failed_jev_calls_fail_the_run_loudly(tmp_path):
         stub.shutdown()
     assert proc.returncode != 0
     assert "Jev calls failed" in proc.stderr
+    assert "HTTP 401" in proc.stderr, "the failure message should name the HTTP status"
     assert not list((tmp_path / "out").glob("*.eval.txt")), "no leaderboard from a failed run"
