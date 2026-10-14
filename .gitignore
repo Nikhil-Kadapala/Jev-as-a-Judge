@@ -14,3 +14,6 @@ results/
 
 # Fetched evaluation data (fetch_datasets.py); never committed
 /local-data/
+
+# uv lockfile (the Dockerfile installs from pyproject.toml)
+uv.lock
