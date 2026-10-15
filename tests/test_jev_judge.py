@@ -16,6 +16,7 @@ import pytest
 
 from judges.jev_judge.rubric import (
     RELEVANCE_LEVELS,
+    build_nugget_questions,
     build_questions,
     build_state,
     combine,
@@ -83,6 +84,8 @@ class _StubJev:
     def __init__(self, fail: bool = False, flaky: bool = False):
         self.hits = 0
         self.seen = set()
+        self.need_counts = []
+        self.nugget_fields = 0
         self.paths = set()
         self.models = set()
         outer = self
@@ -93,6 +96,10 @@ class _StubJev:
                 outer.hits += 1
                 outer.paths.add(self.path)
                 outer.models.add(body.get("model"))
+                needs = [q for k, q in body["questions"].items() if k.startswith("need_")]
+                outer.need_counts.append(len(needs))
+                outer.nugget_fields += sum(1 for q in needs if isinstance(q["instructions"], dict)
+                                           and "nugget_question" in q["instructions"])
                 if flaky and json.dumps(body, sort_keys=True) not in outer.seen:
                     # first attempt at each distinct request fails with a status the SDK does not retry
                     outer.seen.add(json.dumps(body, sort_keys=True))
@@ -241,3 +248,94 @@ def test_failed_jev_calls_fail_the_run_loudly(tmp_path):
     assert "Jev calls failed" in proc.stderr
     assert "HTTP 401" in proc.stderr, "the failure message should name the HTTP status"
     assert not list((tmp_path / "out").glob("*.eval.txt")), "no leaderboard from a failed run"
+
+
+# ---- nugget-bank coverage -----------------------------------------------------------------------
+
+def test_build_nugget_questions_keeps_need_ids_and_uses_answers():
+    qs = build_nugget_questions([("Q one?", ["A1", "A2"], False), ("A claim.", (), True),
+                                 ("Q bare?", (), False)])
+    assert list(qs) == ["relevance", "usefulness", "need_0", "need_1", "need_2"]
+    assert qs["need_0"].instructions["accepted_answers"] == ["A1", "A2"]
+    assert "nugget_claim" in qs["need_1"].instructions
+    assert "accepted_answers" not in qs["need_2"].instructions
+
+
+def _kiddie_topic_ids():
+    return [json.loads(line)["request_id"] for line in KIDDIE_TOPICS.read_text().splitlines()]
+
+
+def _write_bank(path: Path, topic_ids, per_topic: int):
+    from autojudge_base.nugget_data import Answer, NuggetBank, NuggetBanks, NuggetQuestion, write_nugget_banks
+    banks = []
+    for tid in topic_ids:
+        bank = NuggetBank(query_id=tid, title_query=tid)
+        bank.add_nuggets([
+            NuggetQuestion.from_lazy(query_id=tid, question=f"Question {i} for {tid}?",
+                                     gold_answers=[f"answer {i}"])
+            for i in range(per_topic)
+        ])
+        banks.append(bank)
+    write_nugget_banks(NuggetBanks.from_banks_list(banks), path)
+
+
+def _run_nuggets(stub, tmp_path: Path, bank: Path, extra=()):
+    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}",
+               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test")
+    return subprocess.run(
+        [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+         "--variant", "nuggets", "--nugget-banks", str(bank),
+         "--rag-responses", str(KIDDIE_RESPONSES), "--rag-topics", str(KIDDIE_TOPICS),
+         "--limit-topics", "2", "--out-dir", str(tmp_path / "out"), *extra],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+    )
+
+
+def test_nuggets_variant_asks_one_question_per_nugget(tmp_path):
+    first_two = _kiddie_topic_ids()[:2]
+    bank = tmp_path / "bank.nuggets.jsonl"
+    _write_bank(bank, first_two, per_topic=5)
+    stub = _StubJev()
+    try:
+        proc = _run_nuggets(stub, tmp_path, bank)
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert set(stub.need_counts) == {5}, "every request should carry exactly the bank's 5 nuggets"
+    assert stub.nugget_fields == 5 * len(stub.need_counts)
+    overall = {k: v for k, v in _leaderboard(tmp_path).items() if k[2] == "JEV_OVERALL" and k[1] != "all"}
+    assert len(overall) == 4 * 2
+
+
+def test_nuggets_variant_falls_back_for_a_topic_without_a_bank(tmp_path):
+    first_two = _kiddie_topic_ids()[:2]
+    bank = tmp_path / "bank.nuggets.jsonl"
+    _write_bank(bank, first_two[:1], per_topic=4)          # the second topic has no bank
+    stub = _StubJev()
+    try:
+        proc = _run_nuggets(stub, tmp_path, bank)
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert 4 in stub.need_counts, "the topic with a bank is scored from its nuggets"
+    assert any(c != 4 for c in stub.need_counts), "the topic without one uses the request's sentences"
+    assert "1 topic(s) had no nuggets" in proc.stderr
+
+
+def test_nuggets_setting_without_a_bank_fails_clearly(tmp_path):
+    stub = _StubJev()
+    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}",
+               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+             "-J", "coverage_from=nuggets", "--rag-responses", str(KIDDIE_RESPONSES),
+             "--rag-topics", str(KIDDIE_TOPICS), "--limit-topics", "1",
+             "--out-dir", str(tmp_path / "out")],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+        )
+    finally:
+        stub.shutdown()
+    assert proc.returncode != 0
+    assert "no nugget banks were supplied" in proc.stderr
+    assert stub.hits == 0

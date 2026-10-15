@@ -19,6 +19,8 @@ judge_settings:
   w_usefulness: 0.3
   w_coverage: 0.3
   max_needs: 8              # at most this many problem-statement sentences become coverage questions
+  coverage_from: needs      # 'needs' (request sentences) or 'nuggets' (needs --nugget-banks)
+  max_nuggets: 80           # cap on nuggets per topic when coverage_from is nuggets
   max_concurrency: 32       # concurrent Jev requests (the API allows ~80 requests/second)
   max_response_chars: 60000 # defensive cap so one state stays within Jev's 32k-token limit
 
@@ -32,3 +34,9 @@ variants:
       w_relevance: 0.5
       w_usefulness: 0.0
       w_coverage: 0.5
+  # Coverage per nugget from a supplied nugget bank, falling back to request sentences for a topic
+  # without one. Run with: --variant nuggets --nugget-banks <file>
+  nuggets:
+    judge_uses_nuggets: true
+    judge_settings:
+      coverage_from: nuggets

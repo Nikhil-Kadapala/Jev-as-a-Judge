@@ -21,6 +21,7 @@ from autojudge_base import (
     LeaderboardSpec,
     LlmConfigProtocol,
     MeasureSpec,
+    NuggetBanks,
     NuggetBanksProtocol,
     Qrels,
     Report,
@@ -30,6 +31,8 @@ from tqdm import tqdm
 from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
 
 from .rubric import (
+    Nugget,
+    build_nugget_questions,
     build_questions,
     build_state,
     combine,
@@ -43,7 +46,8 @@ JEV_SPEC = LeaderboardSpec(measures=(
     MeasureSpec("JEV_USEFULNESS", description="How much specific, substantive information the "
                 "response gives, from Jev's 4-level usefulness score scaled to 0.0-1.0 (higher is better)"),
     MeasureSpec("JEV_COVERAGE", description="Mean Jev probability that the response addresses each "
-                "sentence of the request's problem statement, 0.0-1.0 (higher is better)"),
+                "coverage item, 0.0-1.0 (higher is better). An item is a sentence of the request, "
+                "or a nugget from the supplied nugget bank when the setting coverage_from is nuggets"),
     MeasureSpec("JEV_OVERALL", description="Weighted mean of relevance, usefulness and coverage "
                 "(weights are the judge settings w_relevance, w_usefulness, w_coverage), 0.0-1.0; "
                 "empty responses score 0.0 (higher is better)"),
@@ -59,6 +63,9 @@ class JevJudge:
         judge_class: "judges.jev_judge.jev_judge:JevJudge"
     """
 
+    # Tells the runner how to load --nugget-banks (used when coverage_from is "nuggets")
+    nugget_banks_type = NuggetBanks
+
     def judge(
         self,
         rag_responses: Iterable[Report],
@@ -73,6 +80,8 @@ class JevJudge:
         w_usefulness: float = 0.3,
         w_coverage: float = 0.3,
         max_needs: int = 8,
+        coverage_from: str = "needs",
+        max_nuggets: int = 80,
         max_concurrency: int = 32,
         max_response_chars: int = 60000,
         **kwargs: Any,
@@ -80,6 +89,11 @@ class JevJudge:
         weights = {"relevance": w_relevance, "usefulness": w_usefulness, "coverage": w_coverage}
         if min(weights.values()) < 0 or sum(weights.values()) <= 0:
             raise ValueError(f"judge weights must be non-negative and not all zero, got {weights}")
+        if coverage_from not in ("needs", "nuggets"):
+            raise ValueError(f"coverage_from must be 'needs' or 'nuggets', got {coverage_from!r}")
+        if coverage_from == "nuggets" and nugget_banks is None:
+            raise ValueError("coverage_from is 'nuggets' but no nugget banks were supplied "
+                             "(pass --nugget-banks FILE and enable judge_uses_nuggets)")
 
         # Topic files can list a request twice (e.g. one per collection); the first wins.
         topics: Dict[str, Request] = {}
@@ -96,6 +110,7 @@ class JevJudge:
         scored: Set[Tuple[str, str]] = set()
         run_ids: Set[str] = set()
         skipped = 0
+        without_bank: Set[str] = set()
         for report in reports:
             run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
             topic = topics.get(topic_id)
@@ -112,13 +127,21 @@ class JevJudge:
             needs = request_needs(topic.problem_statement, topic.title, topic.background, max_needs)
             state = build_state(topic.title, topic.background, topic.problem_statement,
                                 text[:max_response_chars])
-            questions = build_questions(needs)
+            nuggets = _topic_nuggets(nugget_banks, topic_id, max_nuggets) \
+                if coverage_from == "nuggets" else []
+            if coverage_from == "nuggets" and not nuggets:
+                without_bank.add(topic_id)   # no usable bank: fall back to the request's sentences
+            questions = build_nugget_questions(nuggets) if nuggets else build_questions(needs)
             key = _cache_key(llm_config.model, state, questions)
             job_for.append((run_id, topic_id, len(jobs)))
             jobs.append((key, state, questions))
         if skipped:
             print(f"[JevJudge] skipped {skipped} report(s) whose topic is not in the topics file",
                   file=sys.stderr)
+
+        if without_bank:
+            print(f"[JevJudge] {len(without_bank)} topic(s) had no nuggets; coverage for them uses "
+                  "the request's sentences", file=sys.stderr)
 
         # A run that submitted nothing for a topic is scored like an empty report, so skipping a
         # topic cannot lift its mean
@@ -135,6 +158,30 @@ class JevJudge:
             builder.add(run_id=run_id, topic_id=topic_id, values=combine(results[i], weights))
 
         return builder.build(expected_topic_ids=expected_topic_ids, on_missing="fix_aggregate")
+
+
+def _topic_nuggets(nugget_banks: Optional[NuggetBanksProtocol], topic_id: str,
+                   max_nuggets: int) -> List[Nugget]:
+    """A topic's nuggets as (text, accepted answers, is_claim), in a fixed order so the questions,
+    and so the cache keys, are identical across runs."""
+    bank = getattr(nugget_banks, "banks", {}).get(topic_id) if nugget_banks is not None else None
+    if bank is None:
+        return []
+    items: List[Nugget] = []
+    for key in sorted(bank.nugget_bank):
+        nugget = bank.nugget_bank[key]
+        claim = getattr(nugget, "claim", None)
+        question = getattr(nugget, "question", None)
+        if claim:
+            items.append((claim, (), True))
+        elif question:
+            items.append((question, _answer_texts(getattr(nugget, "answers", None)), False))
+    return items[:max_nuggets]
+
+
+def _answer_texts(answers: Any) -> List[str]:
+    values = answers.values() if isinstance(answers, dict) else (answers or [])
+    return [a.answer for a in values if getattr(a, "answer", None)]
 
 
 def _api_root(base_url: Optional[str]) -> Optional[str]:

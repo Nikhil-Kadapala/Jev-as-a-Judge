@@ -11,7 +11,7 @@ Per (request, response) pair, one Jev call asks:
 """
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from typesafe_sdk import Noul, NoulCriteria, Score
 
@@ -64,8 +64,8 @@ def build_state(title: Optional[str], background: Optional[str],
     return {"request": request, "response": response_text}
 
 
-def build_questions(needs: Sequence[str]) -> Dict[str, Any]:
-    questions: Dict[str, Any] = {
+def _score_questions() -> Dict[str, Any]:
+    return {
         "relevance": Score(
             instructions="How directly does `response` answer what `request` asks for?",
             criteria=list(RELEVANCE_LEVELS),
@@ -76,6 +76,10 @@ def build_questions(needs: Sequence[str]) -> Dict[str, Any]:
             criteria=list(USEFULNESS_LEVELS),
         ),
     }
+
+
+def build_questions(needs: Sequence[str]) -> Dict[str, Any]:
+    questions = _score_questions()
     for i, need in enumerate(needs):
         questions[f"need_{i}"] = Noul(
             instructions={
@@ -88,6 +92,52 @@ def build_questions(needs: Sequence[str]) -> Dict[str, Any]:
                       "without giving information",
             ),
         )
+    return questions
+
+
+# A nugget as the rubric sees it: (question or claim text, accepted answers, is_claim)
+Nugget = Tuple[str, Sequence[str], bool]
+
+
+def nugget_question(text: str, accepted_answers: Sequence[str], is_claim: bool) -> Noul:
+    """One yes/no question for one nugget. The answers (or claim) go in named fields that the
+    question refers to, so Jev checks the response against the nugget and nothing else."""
+    if is_claim:
+        return Noul(
+            instructions={"nugget_claim": text,
+                          "question": "Does `response` state `nugget_claim`?"},
+            criteria=NoulCriteria(
+                true="`response` states `nugget_claim`, in the same or other words",
+                false="`response` does not state `nugget_claim`, or says something different",
+            ),
+        )
+    if accepted_answers:
+        return Noul(
+            instructions={"nugget_question": text, "accepted_answers": list(accepted_answers),
+                          "question": "Does `response` answer `nugget_question` with one of "
+                                      "`accepted_answers`?"},
+            criteria=NoulCriteria(
+                true="`response` gives one of `accepted_answers` as the answer to `nugget_question`",
+                false="`response` does not answer `nugget_question`, or gives a different answer",
+            ),
+        )
+    return Noul(
+        instructions={"nugget_question": text,
+                      "question": "Does `response` answer `nugget_question`?"},
+        criteria=NoulCriteria(
+            true="`response` gives a concrete answer to `nugget_question`",
+            false="`response` does not answer `nugget_question`",
+        ),
+    )
+
+
+def build_nugget_questions(nuggets: Sequence[Nugget]) -> Dict[str, Any]:
+    """Like build_questions, but coverage is asked per nugget instead of per request sentence.
+    Nugget questions keep the `need_<i>` ids, so reading the answers back and `combine` are
+    unchanged."""
+    questions = _score_questions()
+    for i, (text, answers, is_claim) in enumerate(nuggets):
+        questions[f"need_{i}"] = nugget_question(text, answers, is_claim)
     return questions
 
 
