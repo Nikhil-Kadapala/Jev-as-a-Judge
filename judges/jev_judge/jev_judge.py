@@ -3,13 +3,16 @@
 JevJudge: leaderboard-only judge that scores each response with TypeSafe's Jev.
 
 Scores how relevant and useful a response is to its request (see rubric.py). Jev is called
-through the TypeSafe SDK, built from the injected `llm_config` (OPENAI_BASE_URL / OPENAI_API_KEY /
-OPENAI_MODEL), so the endpoint and key are never hardcoded.
+through the TypeSafe SDK. Credentials come from TypeSafe's own variables, so the key is never
+hardcoded: TYPESAFE_API_KEY is preferred, with the injected OPENAI_API_KEY only as a fallback, and the
+endpoint is never taken from OPENAI_BASE_URL (that points at an OpenAI-style service, not Jev). The SDK
+resolves the endpoint itself: TYPESAFE_BASE_URL if set, else https://api.typesafe.ai.
 """
 
 import asyncio
 import hashlib
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
@@ -28,6 +31,7 @@ from autojudge_base import (
 )
 from tqdm import tqdm
 from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
+from typesafe_sdk.constants import API_KEY_ENV
 
 from .rubric import (
     build_questions,
@@ -137,15 +141,10 @@ class JevJudge:
         return builder.build(expected_topic_ids=expected_topic_ids, on_missing="fix_aggregate")
 
 
-def _api_root(base_url: Optional[str]) -> Optional[str]:
-    """The SDK appends /v1/systemone itself, so accept a base URL given as the bare root, with
-    /v1, or as the full endpoint URL."""
-    url = (base_url or "").rstrip("/")
-    for suffix in ("/v1/systemone", "/v1"):
-        if url.endswith(suffix):
-            url = url[: -len(suffix)]
-            break
-    return url or None
+def _api_key(llm_config: LlmConfigProtocol) -> Optional[str]:
+    """Jev's own key first; the injected OPENAI_API_KEY only when TYPESAFE_API_KEY is not set. None
+    lets the SDK raise its own "no API key" error."""
+    return os.environ.get(API_KEY_ENV, "").strip() or llm_config.api_key or None
 
 
 def _cache_key(model: Optional[str], state: Mapping[str, Any], questions: Mapping[str, Any]) -> str:
@@ -178,9 +177,9 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
         semaphore = asyncio.Semaphore(max_concurrency)
         progress = tqdm(total=len(pending), desc="Jev", unit="resp")
         async with AsyncTypeSafeClient(
-            api_key=llm_config.api_key or None,
+            api_key=_api_key(llm_config),
             model=llm_config.model,
-            base_url=_api_root(llm_config.base_url),
+            # no base_url: the SDK uses TYPESAFE_BASE_URL or its default, never OPENAI_BASE_URL
             retry=RetryPolicy(max_retries=5, timeout=60.0),
         ) as client:
 
