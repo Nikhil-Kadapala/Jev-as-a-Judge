@@ -14,15 +14,9 @@ TOPICS="data/kiddie/topics/kiddie-topics.jsonl"
 RESPONSES="data/kiddie/runs/repgen/"
 TRUTH="data/kiddie/eval/kiddie_fake.eval.ir_measures.txt"
 
-# --- Run the NaiveJudge (no LLM needed, so this works before the LLM
-# --- endpoint is configured) ---
-# CHANGE THIS to your judge's workflow once you have one:
-WORKFLOW="judges/naive/workflow.yml"
-
-# Other example judges:
-#   judges/naive/workflow.yml             (no LLM used)
-#   judges/tinyjudge/workflow.yml         (minimal LLM judge, requires API key)
-#   judges/complete_example/workflow.yml  (full protocol example, no LLM)
+# --- Run the GptJudge (needs OPENAI_BASE_URL, OPENAI_MODEL and OPENAI_API_KEY) ---
+# Other judge in this repo: judges/jev_judge/workflow.yml
+WORKFLOW="judges/gpt_judge/workflow.yml"
 
 echo "=== Running ${WORKFLOW} on kiddie ==="
 auto-judge run \

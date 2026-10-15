@@ -3,14 +3,14 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "auto-judge-starterkit"
-version = "1.0.0"
-description = "Example AutoJudge implementations for building custom judges"
+name = "trema-jev-judge"
+version = "0.1.0"
+description = "TREC AutoJudge judge that scores RAG responses against a relevance/faithfulness/coverage rubric using TypeSafe's Jev"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
-    {name = "TREC AutoJudge Team"}
+    {name = "Nikhil Kadapala"}
 ]
 keywords = ["trec", "autojudge", "rag", "evaluation", "ir"]
 classifiers = [
@@ -28,7 +28,9 @@ classifiers = [
 
 dependencies = [
     "autojudge-base>=1.0.0",
+    "openai>=1.60",
     "tira>=0.0.100",
+    "typesafe-sdk>=0.7.0",
 ]
 
 [project.optional-dependencies]
@@ -43,13 +45,13 @@ evaluate = [
     "autojudge-evaluate>=1.0.0",
 ]
 all = [
-    "auto-judge-starterkit[minima-llm,evaluate,test]",
+    "trema-jev-judge[minima-llm,evaluate,test]",
     "tqdm>=4.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/trec-auto-judge/auto-judge-starter-kit"
-Repository = "https://github.com/trec-auto-judge/auto-judge-starter-kit"
+Homepage = "https://github.com/Nikhil-Kadapala/TREMA-JEV-JUDGE"
+Repository = "https://github.com/Nikhil-Kadapala/TREMA-JEV-JUDGE"
 
 [tool.setuptools.packages.find]
 where = ["."]

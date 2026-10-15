@@ -1,0 +1,34 @@
+# JevJudge workflow configuration
+# Leaderboard-only judge: relevance, usefulness and coverage of each response, scored by TypeSafe's Jev.
+
+judge_class: "judges.jev_judge.jev_judge:JevJudge"
+
+# Lifecycle flags
+create_nuggets: false
+create_qrels: false
+judge: true
+
+uses_llm: true
+
+settings:
+  filebase: "{_name}"
+
+judge_settings:
+  # Weights of the three rubric dimensions in JEV_OVERALL (normalised, so they need not sum to 1)
+  w_relevance: 0.4
+  w_usefulness: 0.3
+  w_coverage: 0.3
+  max_needs: 8              # at most this many problem-statement sentences become coverage questions
+  max_concurrency: 32       # concurrent Jev requests (the API allows ~80 requests/second)
+  max_response_chars: 60000 # defensive cap so one state stays within Jev's 32k-token limit
+
+# Named configurations that override settings:
+#   auto-judge run --workflow workflow.yml --variant <name>
+variants:
+  base: {}
+  # Weight relevance and coverage equally, ignoring usefulness
+  relevance-coverage:
+    judge_settings:
+      w_relevance: 0.5
+      w_usefulness: 0.0
+      w_coverage: 0.5

@@ -3,10 +3,10 @@
 Run a judge workflow against multiple datasets.
 
 Usage:
-    python run_all_datasets.py --workflow judges/naive/workflow.yml
-    python run_all_datasets.py --workflow judges/naive/workflow.yml --datasets my_datasets.yml
-    python run_all_datasets.py --workflow judges/naive/workflow.yml --runs prio1
-    python run_all_datasets.py --workflow judges/naive/workflow.yml --topics assessed
+    python run_all_datasets.py --workflow judges/gpt_judge/workflow.yml
+    python run_all_datasets.py --workflow judges/gpt_judge/workflow.yml --datasets my_datasets.yml
+    python run_all_datasets.py --workflow judges/gpt_judge/workflow.yml --runs prio1
+    python run_all_datasets.py --workflow judges/gpt_judge/workflow.yml --topics assessed
 """
 
 import os

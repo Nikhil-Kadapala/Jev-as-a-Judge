@@ -1,0 +1,223 @@
+"""Tests for the JevJudge rubric and its Jev integration.
+
+The integration tests run `auto-judge run` against a local stub of Jev's POST /v1/systemone, so
+they need no TypeSafe credentials.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+from judges.jev_judge.rubric import (
+    RELEVANCE_LEVELS,
+    build_questions,
+    build_state,
+    combine,
+    empty_measures,
+    request_needs,
+    split_needs,
+)
+
+REPO = Path(__file__).parent.parent
+WORKFLOW = REPO / "judges" / "jev_judge" / "workflow.yml"
+KIDDIE_RESPONSES = REPO / "data" / "kiddie" / "runs" / "repgen"
+KIDDIE_TOPICS = REPO / "data" / "kiddie" / "topics" / "kiddie-topics.jsonl"
+
+WEIGHTS = {"relevance": 0.4, "usefulness": 0.3, "coverage": 0.3}
+
+
+# ---- rubric (pure) ----------------------------------------------------------------------------
+
+def test_split_needs_sentences_and_cap():
+    text = "I want to understand X. I'm also curious about Y? Could you explain Z."
+    assert split_needs(text, 8) == ["I want to understand X.", "I'm also curious about Y?",
+                                    "Could you explain Z."]
+    assert split_needs(text, 2) == ["I want to understand X.", "I'm also curious about Y?"]
+
+
+def test_request_needs_falls_back_to_title_then_background():
+    assert request_needs("", "A title", "A background.", 8) == ["A title"]
+    assert request_needs(None, "", "A background.", 8) == ["A background."]
+    assert request_needs(None, None, None, 8) == []
+
+
+def test_build_state_omits_empty_request_fields():
+    state = build_state("", "", "What is X?", "X is Y.")
+    assert state == {"request": {"problem_statement": "What is X?"}, "response": "X is Y."}
+
+
+def test_build_questions_ids_and_types():
+    qs = build_questions(["need a", "need b"])
+    assert list(qs) == ["relevance", "usefulness", "need_0", "need_1"]
+    assert qs["relevance"].type == "score" and qs["need_0"].type == "noul"
+
+
+def test_combine_normalises_and_weights():
+    top = len(RELEVANCE_LEVELS) - 1
+    m = combine({"relevance": top, "usefulness": 0, "needs": [1.0, 0.0]}, WEIGHTS)
+    assert m["JEV_RELEVANCE"] == 1.0 and m["JEV_USEFULNESS"] == 0.0 and m["JEV_COVERAGE"] == 0.5
+    assert m["JEV_OVERALL"] == pytest.approx(0.4 * 1.0 + 0.3 * 0.0 + 0.3 * 0.5)
+
+
+def test_combine_weights_are_normalised_and_zero_weight_ignores_dimension():
+    raw = {"relevance": 3, "usefulness": 0, "needs": [1.0]}
+    m = combine(raw, {"relevance": 1.0, "usefulness": 0.0, "coverage": 1.0})
+    assert m["JEV_OVERALL"] == pytest.approx(1.0)
+
+
+def test_empty_measures_are_bottom_grade():
+    assert set(empty_measures().values()) == {0.0}
+
+
+# ---- integration against a stub Jev endpoint --------------------------------------------------
+
+class _StubJev:
+    """POST /v1/systemone: answers every Score with its top level and every Noul with 0.75."""
+
+    def __init__(self, fail: bool = False):
+        self.hits = 0
+        self.paths = set()
+        self.models = set()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                outer.hits += 1
+                outer.paths.add(self.path)
+                outer.models.add(body.get("model"))
+                if fail:
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                answers = {}
+                for qid, q in body["questions"].items():
+                    if q["type"] == "score":
+                        n = len(q["criteria"])
+                        answers[qid] = {
+                            "type": "score", "score": float(n - 1), "confidence": 1.0,
+                            "legend": {str(i): f"level {i}" for i in range(n)},
+                            "probabilities": {str(i): 1.0 if i == n - 1 else 0.0 for i in range(n)},
+                        }
+                    else:
+                        answers[qid] = {"type": "noul", "noul": 0.75}
+                payload = json.dumps({"model": "jev-1.13.0", "answers": answers,
+                                      "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def shutdown(self):
+        self.server.shutdown()
+
+
+def _run(stub: _StubJev, tmp_path: Path, base_suffix: str = ""):
+    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}{base_suffix}",
+               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test", CACHE_DIR=str(tmp_path / "cache"))
+    return subprocess.run(
+        [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+         "--rag-responses", str(KIDDIE_RESPONSES), "--rag-topics", str(KIDDIE_TOPICS),
+         "--limit-topics", "2", "--out-dir", str(tmp_path / "out")],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+    )
+
+
+def _leaderboard(tmp_path: Path):
+    files = list((tmp_path / "out").glob("*.eval.txt"))
+    assert len(files) == 1, files
+    rows = [line.split() for line in files[0].read_text().splitlines() if line.strip()]
+    return {(r[0], r[1], r[2]): float(r[3]) for r in rows}   # (run, topic, measure) -> value
+
+
+@pytest.mark.parametrize("url,root", [
+    ("https://api.typesafe.ai", "https://api.typesafe.ai"),
+    ("https://api.typesafe.ai/", "https://api.typesafe.ai"),
+    ("https://api.typesafe.ai/v1", "https://api.typesafe.ai"),
+    ("https://api.typesafe.ai/v1/systemone", "https://api.typesafe.ai"),
+    ("https://api.typesafe.ai/v1/systemone/", "https://api.typesafe.ai"),
+    ("", None),
+    (None, None),
+])
+def test_api_root_accepts_root_v1_or_full_endpoint(url, root):
+    from judges.jev_judge.jev_judge import _api_root
+    assert _api_root(url) == root
+
+
+@pytest.mark.parametrize("suffix", ["", "/v1", "/v1/systemone"],
+                         ids=["bare-root", "with-v1", "full-endpoint"])
+def test_end_to_end_against_stub_jev_then_cache_replay(tmp_path, suffix):
+    stub = _StubJev()
+    try:
+        proc = _run(stub, tmp_path, suffix)
+        assert proc.returncode == 0, proc.stderr[-2000:]
+        assert stub.paths == {"/v1/systemone"} and stub.models == {"jev-test"}
+        scores = _leaderboard(tmp_path)
+        overall = {k: v for k, v in scores.items() if k[2] == "JEV_OVERALL" and k[1] != "all"}
+        assert len(overall) == 4 * 2                       # 4 kiddie runs x 2 topics
+        # stub: relevance and usefulness at the top level, coverage 0.75
+        assert set(round(v, 6) for v in overall.values()) == {round(0.4 + 0.3 + 0.3 * 0.75, 6)}
+
+        first_hits = stub.hits
+        assert first_hits > 0
+        (tmp_path / "out").rename(tmp_path / "out1")
+        assert _run(stub, tmp_path, suffix).returncode == 0
+        assert stub.hits == first_hits, "second run should replay entirely from the cache"
+    finally:
+        stub.shutdown()
+
+
+def test_topic_a_run_skipped_is_scored_as_empty(tmp_path):
+    first_report = json.loads((KIDDIE_RESPONSES / "run1.jsonl").read_text().splitlines()[0])
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "partial.jsonl").write_text(json.dumps(first_report) + "\n", encoding="utf-8")
+    answered = first_report["metadata"]["topic_id"]
+    run_id = first_report["metadata"]["run_id"]
+
+    stub = _StubJev()
+    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}",
+               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+             "--rag-responses", str(runs), "--rag-topics", str(KIDDIE_TOPICS),
+             "--limit-topics", "2", "--out-dir", str(tmp_path / "out")],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+        )
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "scored 1 missing run/topic report(s) as empty" in proc.stderr
+
+    overall = {k[1]: v for k, v in _leaderboard(tmp_path).items()
+               if k[0] == run_id and k[2] == "JEV_OVERALL" and k[1] != "all"}
+    assert len(overall) == 2, "the skipped topic must still have a row"
+    assert overall.pop(answered) > 0.5
+    assert list(overall.values()) == [0.0]
+
+
+def test_failed_jev_calls_fail_the_run_loudly(tmp_path):
+    stub = _StubJev(fail=True)
+    try:
+        proc = _run(stub, tmp_path)
+    finally:
+        stub.shutdown()
+    assert proc.returncode != 0
+    assert "Jev calls failed" in proc.stderr
+    assert not list((tmp_path / "out").glob("*.eval.txt")), "no leaderboard from a failed run"
