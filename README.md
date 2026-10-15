@@ -75,8 +75,8 @@ Tier 1 output may be committed as a fixture; tier 2 output must not be. Every
 The [TREC AutoJudge Participant HowTo](https://github.com/trec-auto-judge/.github/blob/main/profile/howto/README.md)
 is the canonical guide. This repository started from the
 [auto-judge starter kit](https://github.com/trec-auto-judge/auto-judge-starter-kit)
-and keeps its example judges (`complete_example`, `naive`, `tinyjudge`) until
-submission.
+and has dropped its example judges (`complete_example`, `naive`, `tinyjudge`).
+`judges/gpt_judge/README.md` covers running the GPT judge against Vertex AI Model Garden.
 
 ## Project structure
 
@@ -88,10 +88,8 @@ trema-jev-judge/
 ├── fetch_datasets.py        # Download released datasets into ./local-data/
 ├── datasets.yml             # Dataset registry used by run_all_datasets.py
 ├── judges/
-│   ├── jev_judge/           # This judge
-│   ├── complete_example/    # Starter-kit examples (removed before submission)
-│   ├── naive/
-│   └── tinyjudge/
+│   ├── jev_judge/           # Jev relevance/usefulness/coverage judge
+│   └── gpt_judge/           # GPT relevance/usefulness judge (any OpenAI-compatible endpoint)
 ├── data/kiddie/             # Synthetic test dataset
 ├── local-data/              # Fetched evaluation datasets (gitignored)
 └── tests/
