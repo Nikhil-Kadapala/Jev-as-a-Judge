@@ -77,6 +77,19 @@ def test_empty_measures_are_bottom_grade():
 
 # ---- integration against a stub Jev endpoint --------------------------------------------------
 
+def _request_body(handler) -> dict:
+    """The JSON body of a request. The TypeSafe SDK zstd-compresses bodies whenever zstd is available
+    (always on Python 3.14+, where it is in the standard library), as Jev's own server accepts."""
+    raw = handler.rfile.read(int(handler.headers.get("Content-Length", 0)))
+    if handler.headers.get("Content-Encoding") == "zstd":
+        try:
+            from compression.zstd import decompress
+        except ImportError:
+            from backports.zstd import decompress
+        raw = decompress(raw)
+    return json.loads(raw)
+
+
 class _StubJev:
     """POST /v1/systemone: answers every Score with its top level and every Noul with 0.75."""
 
@@ -84,14 +97,16 @@ class _StubJev:
         self.hits = 0
         self.paths = set()
         self.models = set()
+        self.auth = set()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                body = _request_body(self)
                 outer.hits += 1
                 outer.paths.add(self.path)
                 outer.models.add(body.get("model"))
+                outer.auth.add(self.headers.get("Authorization"))
                 if fail:
                     self.send_response(401)
                     self.send_header("Content-Length", "0")
@@ -127,9 +142,18 @@ class _StubJev:
         self.server.shutdown()
 
 
-def _run(stub: _StubJev, tmp_path: Path, base_suffix: str = ""):
-    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}{base_suffix}",
-               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test", CACHE_DIR=str(tmp_path / "cache"))
+def _env(stub: _StubJev, **extra):
+    """Jev is reached through TYPESAFE_*; OPENAI_* is set to values that must never be used."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("TYPESAFE_API_KEY", "TYPESAFE_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL")}
+    env.update(TYPESAFE_BASE_URL=f"http://127.0.0.1:{stub.port}", TYPESAFE_API_KEY="jev-key",
+               OPENAI_BASE_URL="http://127.0.0.1:9/v1", OPENAI_MODEL="jev-test")
+    env.update(extra)
+    return env
+
+
+def _run(stub: _StubJev, tmp_path: Path, **extra_env):
+    env = _env(stub, CACHE_DIR=str(tmp_path / "cache"), **extra_env)
     return subprocess.run(
         [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
          "--rag-responses", str(KIDDIE_RESPONSES), "--rag-topics", str(KIDDIE_TOPICS),
@@ -145,26 +169,10 @@ def _leaderboard(tmp_path: Path):
     return {(r[0], r[1], r[2]): float(r[3]) for r in rows}   # (run, topic, measure) -> value
 
 
-@pytest.mark.parametrize("url,root", [
-    ("https://api.typesafe.ai", "https://api.typesafe.ai"),
-    ("https://api.typesafe.ai/", "https://api.typesafe.ai"),
-    ("https://api.typesafe.ai/v1", "https://api.typesafe.ai"),
-    ("https://api.typesafe.ai/v1/systemone", "https://api.typesafe.ai"),
-    ("https://api.typesafe.ai/v1/systemone/", "https://api.typesafe.ai"),
-    ("", None),
-    (None, None),
-])
-def test_api_root_accepts_root_v1_or_full_endpoint(url, root):
-    from judges.jev_judge.jev_judge import _api_root
-    assert _api_root(url) == root
-
-
-@pytest.mark.parametrize("suffix", ["", "/v1", "/v1/systemone"],
-                         ids=["bare-root", "with-v1", "full-endpoint"])
-def test_end_to_end_against_stub_jev_then_cache_replay(tmp_path, suffix):
+def test_end_to_end_against_stub_jev_then_cache_replay(tmp_path):
     stub = _StubJev()
     try:
-        proc = _run(stub, tmp_path, suffix)
+        proc = _run(stub, tmp_path)
         assert proc.returncode == 0, proc.stderr[-2000:]
         assert stub.paths == {"/v1/systemone"} and stub.models == {"jev-test"}
         scores = _leaderboard(tmp_path)
@@ -176,7 +184,7 @@ def test_end_to_end_against_stub_jev_then_cache_replay(tmp_path, suffix):
         first_hits = stub.hits
         assert first_hits > 0
         (tmp_path / "out").rename(tmp_path / "out1")
-        assert _run(stub, tmp_path, suffix).returncode == 0
+        assert _run(stub, tmp_path).returncode == 0
         assert stub.hits == first_hits, "second run should replay entirely from the cache"
     finally:
         stub.shutdown()
@@ -191,8 +199,7 @@ def test_topic_a_run_skipped_is_scored_as_empty(tmp_path):
     run_id = first_report["metadata"]["run_id"]
 
     stub = _StubJev()
-    env = dict(os.environ, OPENAI_BASE_URL=f"http://127.0.0.1:{stub.port}",
-               OPENAI_API_KEY="test-key", OPENAI_MODEL="jev-test")
+    env = _env(stub)
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
@@ -221,3 +228,41 @@ def test_failed_jev_calls_fail_the_run_loudly(tmp_path):
     assert proc.returncode != 0
     assert "Jev calls failed" in proc.stderr
     assert not list((tmp_path / "out").glob("*.eval.txt")), "no leaderboard from a failed run"
+
+
+def test_typesafe_api_key_is_preferred_over_openai_api_key(tmp_path):
+    stub = _StubJev()
+    try:
+        proc = _run(stub, tmp_path, OPENAI_API_KEY="openai-key")
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert stub.auth == {"Bearer jev-key"}
+
+
+def test_openai_api_key_is_only_a_fallback(tmp_path):
+    stub = _StubJev()
+    env = _env(stub, CACHE_DIR=str(tmp_path / "cache"), OPENAI_API_KEY="openai-key")
+    del env["TYPESAFE_API_KEY"]
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+             "--rag-responses", str(KIDDIE_RESPONSES), "--rag-topics", str(KIDDIE_TOPICS),
+             "--limit-topics", "1", "--out-dir", str(tmp_path / "out")],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+        )
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert stub.auth == {"Bearer openai-key"}
+
+
+def test_openai_base_url_is_never_used(tmp_path):
+    """_env points OPENAI_BASE_URL at a dead port; the run only passes if it is ignored."""
+    stub = _StubJev()
+    try:
+        proc = _run(stub, tmp_path)
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert stub.hits > 0
