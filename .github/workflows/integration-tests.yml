@@ -25,16 +25,18 @@ jobs:
           pip3 install .[test]
           pip3 install --no-deps ir_datasets
 
-      - name: Test judges/naive
+      - name: Start stub OpenAI endpoint
         run: |
-          tira-cli code-submission \
-            --dry-run \
-            --path . \
-            --task trec-auto-judge \
-            --dataset kiddie-20260605-training \
-            --command 'auto-judge run --workflow /auto-judge/judges/naive/workflow.yml --rag-responses $inputDataset/runs/*/ --rag-topics $inputDataset/topics/*.jsonl --out-dir $outputDir'
+          # No LLM endpoint or secrets in CI: gpt_judge talks to a local stub that returns fixed grades.
+          # Containers reach the runner through its primary IP, not localhost.
+          HOST_IP=$(hostname -I | awk '{print $1}')
+          nohup python3 .github/ci/stub_openai_server.py 8000 > stub.log 2>&1 &
+          for i in $(seq 1 20); do curl -sf -X POST "http://localhost:8000/v1/chat/completions" -d '{}' >/dev/null && break; sleep 0.5; done
+          echo "OPENAI_BASE_URL=http://${HOST_IP}:8000/v1" >> "$GITHUB_ENV"
+          echo "OPENAI_MODEL=stub" >> "$GITHUB_ENV"
+          echo "OPENAI_API_KEY=stub" >> "$GITHUB_ENV"
 
-      - name: Test judges/tinyjudge
+      - name: Test judges/gpt_judge
         run: |
           tira-cli code-submission \
             --dry-run \
@@ -42,5 +44,8 @@ jobs:
             --forward-environment-variable OPENAI_BASE_URL OPENAI_MODEL OPENAI_API_KEY \
             --task trec-auto-judge \
             --dataset kiddie-20260605-training \
-            --command 'auto-judge run --workflow /auto-judge/judges/tinyjudge/workflow.yml --rag-responses $inputDataset/runs/*/ --rag-topics $inputDataset/topics/*.jsonl --out-dir $outputDir'
+            --command 'auto-judge run --workflow /auto-judge/judges/gpt_judge/workflow.yml --rag-responses $inputDataset/runs/*/ --rag-topics $inputDataset/topics/*.jsonl --out-dir $outputDir'
 
+      - name: Stub log
+        if: always()
+        run: cat stub.log || true
