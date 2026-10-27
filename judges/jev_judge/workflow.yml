@@ -8,9 +8,10 @@ create_nuggets: false
 create_qrels: false
 judge: true
 
-# Jev is reached through TYPESAFE_API_KEY / TYPESAFE_BASE_URL, not the OPENAI_BASE_URL endpoint that
-# tests/test_endpoint_contract.py checks for, so that case is an expected failure for this judge.
-uses_llm: false
+# Jev is reached through TYPESAFE_API_KEY / TYPESAFE_BASE_URL, not OPENAI_BASE_URL. Read only by
+# tests/test_endpoint_contract.py, which then points the TYPESAFE_* variables at its pretend endpoint.
+uses_llm: true
+llm_endpoint: typesafe
 
 settings:
   filebase: "{_name}"

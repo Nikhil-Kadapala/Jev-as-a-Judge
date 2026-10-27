@@ -50,6 +50,14 @@ def _uses_llm(workflow: Path) -> bool:
     return yaml.safe_load(workflow.read_text(encoding="utf-8")).get("uses_llm", True)
 
 
+def _endpoint_family(workflow: Path) -> str:
+    """`llm_endpoint: typesafe` in a workflow.yml declares that the judge reaches its LLM through
+    TYPESAFE_API_KEY / TYPESAFE_BASE_URL (Jev) rather than the OPENAI_* variables. Read only by
+    this test; the workflow runner ignores the key."""
+    import yaml
+    return yaml.safe_load(workflow.read_text(encoding="utf-8")).get("llm_endpoint", "openai")
+
+
 PARAMS = [
     w if _uses_llm(w) else pytest.param(w, marks=pytest.mark.xfail(
         reason="declares uses_llm: false — no endpoint contact expected", strict=True))
@@ -119,6 +127,11 @@ def test_judge_uses_injected_endpoint(workflow, tmp_path):
         # keep LLM clients snappy against the fake endpoint
         MAX_ATTEMPTS="1", TIMEOUT_S="20", RPM="10000",
     )
+    if _endpoint_family(workflow) == "typesafe":
+        # OPENAI_BASE_URL must stay unused for such a judge: leave it on a dead port.
+        env.update(OPENAI_BASE_URL="http://127.0.0.1:9/v1",
+                   TYPESAFE_BASE_URL=f"http://127.0.0.1:{endpoint.port}",
+                   TYPESAFE_API_KEY="test-key")
     try:
         proc = subprocess.run(
             [sys.executable, "-m", "autojudge_base.cli", "run",
