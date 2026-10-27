@@ -1,8 +1,9 @@
 # TREMA JEV Judge
 
 A [TREC AutoJudge](https://trec-auto-judge.cs.unh.edu/) judge that scores RAG
-system responses against a rubric of **relevance**, **faithfulness** and
+system responses against a rubric of **relevance**, **usefulness** and
 **coverage**, using TypeSafe's [Jev](https://docs.typesafe.ai/) decision model.
+It does not judge faithfulness: the cited documents are not available to the judge.
 
 Jev does not generate text. Each rubric item is posed as a typed question
 (`noul`, `score` or `choice`) about a response, and Jev returns calibrated
@@ -13,14 +14,23 @@ into the leaderboard measures.
 
 | Dimension | What it asks | Jev question |
 |-----------|--------------|--------------|
-| Relevance | How directly the response answers the request | `score` over described levels |
-| Coverage | Whether each need in the request's problem statement is addressed | one `noul` per need |
-| Faithfulness | Whether each sentence is supported by what it cites | `choice` (supports / contradicts / says nothing) |
+| Relevance | How directly the response answers the request | `score` over four described levels |
+| Usefulness | How much specific, substantive information the response gives | `score` over four described levels |
+| Coverage | Whether each need in the request (one per sentence) is addressed | one `noul` per need |
 
-Arithmetic and format checks (length limits, empty responses, citation
-presence) are done in code, not by the model.
+The three are combined into `JEV_OVERALL` with weights set in `workflow.yml`. Normalising,
+weighting and the handling of empty or missing reports are done in code, not by the model.
 
-Status: scaffold under `judges/jev_judge/`; the rubric is under development.
+Coverage can instead be asked per nugget from a supplied nugget bank (the `nuggets`
+variant), which falls back to request sentences for any topic without a bank:
+
+```bash
+auto-judge run --workflow judges/jev_judge/workflow.yml --variant nuggets \
+    --nugget-banks path/to/track.nuggets.jsonl --rag-responses ... --rag-topics ...
+```
+
+The bank file must contain exactly the topics of the dataset being judged; split a pooled
+file per track first (the framework's `NuggetBanks.verify` flags banks for unexpected topics).
 
 ## Running
 

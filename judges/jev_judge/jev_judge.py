@@ -24,6 +24,7 @@ from autojudge_base import (
     LeaderboardSpec,
     LlmConfigProtocol,
     MeasureSpec,
+    NuggetBanks,
     NuggetBanksProtocol,
     Qrels,
     Report,
@@ -34,6 +35,8 @@ from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
 from typesafe_sdk.constants import API_KEY_ENV, DEFAULT_MODEL, DEFAULT_MODEL_ENV
 
 from .rubric import (
+    Nugget,
+    build_nugget_questions,
     build_questions,
     build_state,
     combine,
@@ -47,7 +50,8 @@ JEV_SPEC = LeaderboardSpec(measures=(
     MeasureSpec("JEV_USEFULNESS", description="How much specific, substantive information the "
                 "response gives, from Jev's 4-level usefulness score scaled to 0.0-1.0 (higher is better)"),
     MeasureSpec("JEV_COVERAGE", description="Mean Jev probability that the response addresses each "
-                "sentence of the request's problem statement, 0.0-1.0 (higher is better)"),
+                "coverage item, 0.0-1.0 (higher is better). An item is a sentence of the request, "
+                "or a nugget from the supplied nugget bank when the setting coverage_from is nuggets"),
     MeasureSpec("JEV_OVERALL", description="Weighted mean of relevance, usefulness and coverage "
                 "(weights are the judge settings w_relevance, w_usefulness, w_coverage), 0.0-1.0; "
                 "empty responses score 0.0 (higher is better)"),
@@ -63,6 +67,9 @@ class JevJudge:
         judge_class: "judges.jev_judge.jev_judge:JevJudge"
     """
 
+    # Tells the runner how to load --nugget-banks (used when coverage_from is "nuggets")
+    nugget_banks_type = NuggetBanks
+
     def judge(
         self,
         rag_responses: Iterable[Report],
@@ -77,6 +84,8 @@ class JevJudge:
         w_usefulness: float = 0.3,
         w_coverage: float = 0.3,
         max_needs: int = 8,
+        coverage_from: str = "needs",
+        max_nuggets: int = 80,
         max_concurrency: int = 32,
         max_response_chars: int = 60000,
         **kwargs: Any,
@@ -84,6 +93,11 @@ class JevJudge:
         weights = {"relevance": w_relevance, "usefulness": w_usefulness, "coverage": w_coverage}
         if min(weights.values()) < 0 or sum(weights.values()) <= 0:
             raise ValueError(f"judge weights must be non-negative and not all zero, got {weights}")
+        if coverage_from not in ("needs", "nuggets"):
+            raise ValueError(f"coverage_from must be 'needs' or 'nuggets', got {coverage_from!r}")
+        if coverage_from == "nuggets" and nugget_banks is None:
+            raise ValueError("coverage_from is 'nuggets' but no nugget banks were supplied "
+                             "(pass --nugget-banks FILE and enable judge_uses_nuggets)")
 
         # Topic files can list a request twice (e.g. one per collection); the first wins.
         topics: Dict[str, Request] = {}
@@ -100,6 +114,7 @@ class JevJudge:
         scored: Set[Tuple[str, str]] = set()
         run_ids: Set[str] = set()
         skipped = 0
+        without_bank: Set[str] = set()
         for report in reports:
             run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
             topic = topics.get(topic_id)
@@ -116,13 +131,21 @@ class JevJudge:
             needs = request_needs(topic.problem_statement, topic.title, topic.background, max_needs)
             state = build_state(topic.title, topic.background, topic.problem_statement,
                                 text[:max_response_chars])
-            questions = build_questions(needs)
+            nuggets = _topic_nuggets(nugget_banks, topic_id, max_nuggets) \
+                if coverage_from == "nuggets" else []
+            if coverage_from == "nuggets" and not nuggets:
+                without_bank.add(topic_id)   # no usable bank: fall back to the request's sentences
+            questions = build_nugget_questions(nuggets) if nuggets else build_questions(needs)
             key = _cache_key(_model(llm_config), state, questions)
             job_for.append((run_id, topic_id, len(jobs)))
             jobs.append((key, state, questions))
         if skipped:
             print(f"[JevJudge] skipped {skipped} report(s) whose topic is not in the topics file",
                   file=sys.stderr)
+
+        if without_bank:
+            print(f"[JevJudge] {len(without_bank)} topic(s) had no nuggets; coverage for them uses "
+                  "the request's sentences", file=sys.stderr)
 
         # A run that submitted nothing for a topic is scored like an empty report, so skipping a
         # topic cannot lift its mean
@@ -160,6 +183,30 @@ def _model(llm_config: LlmConfigProtocol) -> str:
     return os.environ.get(DEFAULT_MODEL_ENV, "").strip() or DEFAULT_MODEL
 
 
+def _topic_nuggets(nugget_banks: Optional[NuggetBanksProtocol], topic_id: str,
+                   max_nuggets: int) -> List[Nugget]:
+    """A topic's nuggets as (text, accepted answers, is_claim), in a fixed order so the questions,
+    and so the cache keys, are identical across runs."""
+    bank = getattr(nugget_banks, "banks", {}).get(topic_id) if nugget_banks is not None else None
+    if bank is None:
+        return []
+    items: List[Nugget] = []
+    for key in sorted(bank.nugget_bank):
+        nugget = bank.nugget_bank[key]
+        claim = getattr(nugget, "claim", None)
+        question = getattr(nugget, "question", None)
+        if claim:
+            items.append((claim, (), True))
+        elif question:
+            items.append((question, _answer_texts(getattr(nugget, "answers", None)), False))
+    return items[:max_nuggets]
+
+
+def _answer_texts(answers: Any) -> List[str]:
+    values = answers.values() if isinstance(answers, dict) else (answers or [])
+    return [a.answer for a in values if getattr(a, "answer", None)]
+
+
 def _cache_key(model: Optional[str], state: Mapping[str, Any], questions: Mapping[str, Any]) -> str:
     """Keyed on the model and the question content, never the endpoint, so a cache seeded against
     one endpoint replays against another."""
@@ -185,9 +232,8 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
         else:
             pending.append(i)
 
-    failures: Counter = Counter()
+    failures: Dict[int, str] = {}
     if pending:
-        semaphore = asyncio.Semaphore(max_concurrency)
         progress = tqdm(total=len(pending), desc="Jev", unit="resp")
         async with AsyncTypeSafeClient(
             api_key=_api_key(llm_config),
@@ -196,7 +242,7 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
             retry=RetryPolicy(max_retries=5, timeout=60.0),
         ) as client:
 
-            async def one(i: int) -> None:
+            async def one(i: int, semaphore: asyncio.Semaphore, track: bool) -> None:
                 key, state, questions = jobs[i]
                 try:
                     async with semaphore:
@@ -206,23 +252,36 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                         "usefulness": response.scores["usefulness"].score,
                         "needs": [response.nouls[q].noul for q in questions if q.startswith("need_")],
                     }
-                except Exception as exc:  # report the type only: messages can echo the request
-                    failures[type(exc).__name__] += 1
+                except Exception as exc:
+                    failures[i] = _describe(exc)
                     return
                 finally:
-                    progress.update(1)
+                    if track:
+                        progress.update(1)
+                failures.pop(i, None)
                 results[i] = raw
                 path = _cache_path(llm_config, key)
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(raw), encoding="utf-8")
 
-            await asyncio.gather(*(one(i) for i in pending))
-        progress.close()
+            await asyncio.gather(*(one(i, asyncio.Semaphore(max_concurrency), True) for i in pending))
+            progress.close()
+            if failures:
+                # One more pass at low concurrency: a burst of requests can trip transient errors
+                # that the SDK's own retries did not outlast.
+                retry_semaphore = asyncio.Semaphore(4)
+                await asyncio.gather(*(one(i, retry_semaphore, False) for i in list(failures)))
 
     if failures:
         raise RuntimeError(
-            f"{sum(failures.values())} of {len(jobs)} Jev calls failed ({dict(failures)}). "
-            "Answers already received are cached; fix the endpoint/key and re-run to resume."
+            f"{len(failures)} of {len(jobs)} Jev calls failed ({dict(Counter(failures.values()))}). "
+            "Answers already received are cached; fix the cause and re-run to resume."
         )
     return [r for r in results if r is not None]
+
+
+def _describe(exc: Exception) -> str:
+    """Exception type and HTTP status only: the message can echo the request being judged."""
+    status = getattr(exc, "status", None)
+    return f"{type(exc).__name__} (HTTP {status})" if status else type(exc).__name__
