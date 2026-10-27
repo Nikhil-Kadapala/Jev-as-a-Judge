@@ -266,3 +266,25 @@ def test_openai_base_url_is_never_used(tmp_path):
         stub.shutdown()
     assert proc.returncode == 0, proc.stderr[-2000:]
     assert stub.hits > 0
+
+
+@pytest.mark.parametrize("openai_model", [None, "gpt-4o-mini"])
+def test_model_defaults_to_jev_latest_unless_a_jev_model_is_named(tmp_path, openai_model):
+    """Jev rejects OpenAI model names; unset or the OpenAI default OPENAI_MODEL must become jev-latest."""
+    stub = _StubJev()
+    env = _env(stub, CACHE_DIR=str(tmp_path / "cache"))
+    env.pop("TYPESAFE_DEFAULT_MODEL", None)
+    del env["OPENAI_MODEL"]
+    if openai_model:
+        env["OPENAI_MODEL"] = openai_model
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
+             "--rag-responses", str(KIDDIE_RESPONSES), "--rag-topics", str(KIDDIE_TOPICS),
+             "--limit-topics", "1", "--out-dir", str(tmp_path / "out")],
+            cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
+        )
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert stub.models == {"jev-latest"}

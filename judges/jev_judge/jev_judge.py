@@ -31,7 +31,7 @@ from autojudge_base import (
 )
 from tqdm import tqdm
 from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
-from typesafe_sdk.constants import API_KEY_ENV
+from typesafe_sdk.constants import API_KEY_ENV, DEFAULT_MODEL, DEFAULT_MODEL_ENV
 
 from .rubric import (
     build_questions,
@@ -117,7 +117,7 @@ class JevJudge:
             state = build_state(topic.title, topic.background, topic.problem_statement,
                                 text[:max_response_chars])
             questions = build_questions(needs)
-            key = _cache_key(llm_config.model, state, questions)
+            key = _cache_key(_model(llm_config), state, questions)
             job_for.append((run_id, topic_id, len(jobs)))
             jobs.append((key, state, questions))
         if skipped:
@@ -145,6 +145,19 @@ def _api_key(llm_config: LlmConfigProtocol) -> Optional[str]:
     """Jev's own key first; the injected OPENAI_API_KEY only when TYPESAFE_API_KEY is not set. None
     lets the SDK raise its own "no API key" error."""
     return os.environ.get(API_KEY_ENV, "").strip() or llm_config.api_key or None
+
+
+# llm_config.model falls back to this OpenAI model name when OPENAI_MODEL is unset; Jev rejects it
+_OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+
+
+def _model(llm_config: LlmConfigProtocol) -> str:
+    """OPENAI_MODEL when it names a Jev model; otherwise TYPESAFE_DEFAULT_MODEL, else the SDK's
+    default. Unset or the OpenAI default means the submission environment never chose a Jev model."""
+    model = (llm_config.model or "").strip()
+    if model and model != _OPENAI_DEFAULT_MODEL:
+        return model
+    return os.environ.get(DEFAULT_MODEL_ENV, "").strip() or DEFAULT_MODEL
 
 
 def _cache_key(model: Optional[str], state: Mapping[str, Any], questions: Mapping[str, Any]) -> str:
@@ -178,7 +191,7 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
         progress = tqdm(total=len(pending), desc="Jev", unit="resp")
         async with AsyncTypeSafeClient(
             api_key=_api_key(llm_config),
-            model=llm_config.model,
+            model=_model(llm_config),
             # no base_url: the SDK uses TYPESAFE_BASE_URL or its default, never OPENAI_BASE_URL
             retry=RetryPolicy(max_retries=5, timeout=60.0),
         ) as client:
