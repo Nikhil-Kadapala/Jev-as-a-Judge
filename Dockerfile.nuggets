@@ -1,0 +1,16 @@
+# Jev judge with a pooled nugget bank baked in, for the `nuggets` variant:
+#   auto-judge run --workflow /auto-judge/judges/jev_judge/workflow.yml --variant nuggets \
+#       --nugget-banks /auto-judge/nuggets/pooled.nuggets.jsonl ...
+# The bank is not in git (restricted evaluation data); put it at ./pooled.nuggets.jsonl before building.
+# The base-variant submission keeps using ./Dockerfile.
+FROM ghcr.io/trec-auto-judge/trec-auto-judge-base:dev-0.0.1
+
+ADD judges /auto-judge/judges
+ADD pyproject.toml /auto-judge/
+ADD pooled.nuggets.jsonl /auto-judge/nuggets/pooled.nuggets.jsonl
+
+WORKDIR /auto-judge
+
+RUN . /venv/bin/activate && uv pip install -e .[all]
+
+ADD .git /auto-judge/.git
