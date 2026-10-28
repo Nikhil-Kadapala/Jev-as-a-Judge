@@ -27,6 +27,8 @@ judge_settings:
   max_retries: 5            # SDK-level retries for 429/5xx/timeouts
   timeout_s: 120.0
   max_response_chars: 60000 # defensive cap on the response text sent to the model
+  max_failure_fraction: 0.05 # responses with no valid grades after a retry score 0.0 and are listed on
+                             # stderr; the run stops only when more than this fraction fails
 
 # Named configurations that override settings:
 #   auto-judge run --workflow workflow.yml --variant <name>

@@ -101,10 +101,16 @@ def test_cache_key_depends_on_model_prompt_and_params_only():
 # ---- integration against a Vertex-shaped stub endpoint ----------------------------------------
 
 class _StubVertex:
-    """Answers POST <VERTEX_PATH>/chat/completions with `answer`; anything else is a 404."""
+    """Answers POST <VERTEX_PATH>/chat/completions with `answer`; anything else is a 404.
 
-    def __init__(self, answer):
+    `flaky` makes the first prompt it sees answer with no content (a reasoning model out of tokens):
+    "once" fails only its first request, "always" fails it on every attempt."""
+
+    def __init__(self, answer, flaky=None):
         self.answer = answer
+        self.flaky = flaky
+        self.first_prompt = None
+        self.first_failed = False
         self.hits = 0
         self.models = set()
         self.auth_headers = set()
@@ -124,11 +130,19 @@ class _StubVertex:
                 outer.models.add(request.get("model"))
                 outer.auth_headers.add(self.headers.get("Authorization"))
                 outer.bodies.append(request)
+                prompt = json.dumps(request.get("messages"))
+                if outer.first_prompt is None:
+                    outer.first_prompt = prompt
+                bad = outer.flaky and prompt == outer.first_prompt and (
+                    outer.flaky == "always" or not outer.first_failed)
+                if bad:
+                    outer.first_failed = True
                 payload = json.dumps({
                     "id": "stub", "object": "chat.completion", "created": 0,
                     "model": request.get("model"),
-                    "choices": [{"index": 0, "finish_reason": "stop",
-                                 "message": {"role": "assistant", "content": outer.answer}}],
+                    "choices": [{"index": 0, "finish_reason": "length" if bad else "stop",
+                                 "message": {"role": "assistant",
+                                             "content": None if bad else outer.answer}}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                 }).encode()
                 self.send_response(200)
@@ -226,3 +240,40 @@ def test_unparseable_answers_fail_loudly_without_echoing_them(tmp_path):
     assert proc.returncode != 0
     assert "UnparseableAnswer" in proc.stderr + proc.stdout
     assert secret not in proc.stderr + proc.stdout
+
+
+def test_a_one_off_unparseable_answer_is_retried_and_the_run_completes(tmp_path):
+    stub = _StubVertex('{"relevance": 3, "usefulness": 3}', flaky="once")
+    try:
+        proc = _run(stub, tmp_path)
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "no valid grades" not in proc.stderr
+    rows = [(t, float(v)) for _, t, m, v in _eval_rows(tmp_path) if m == "GPT_OVERALL"]
+    assert rows and all(v == 1.0 for _, v in rows)
+
+
+def test_a_persistently_unparseable_answer_is_scored_zero_and_reported(tmp_path):
+    secret = "SECRET-MODEL-OUTPUT"
+    stub = _StubVertex(f'{{"relevance": 3, "usefulness": 3, "note": "{secret}"}}', flaky="always")
+    try:
+        proc = _run(stub, tmp_path, "-J", "max_failure_fraction=0.5")
+    finally:
+        stub.shutdown()
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert "1 of" in proc.stderr and "UnparseableAnswer(finish_reason=length)" in proc.stderr
+    assert secret not in proc.stderr + proc.stdout
+    per_response = [float(v) for _, t, m, v in _eval_rows(tmp_path)
+                    if m == "GPT_OVERALL" and t != "all"]
+    assert 0.0 in per_response and 1.0 in per_response
+
+
+def test_zero_failure_fraction_restores_fail_fast(tmp_path):
+    stub = _StubVertex('{"relevance": 3, "usefulness": 3}', flaky="always")
+    try:
+        proc = _run(stub, tmp_path, "-J", "max_failure_fraction=0")
+    finally:
+        stub.shutdown()
+    assert proc.returncode != 0
+    assert "UnparseableAnswer" in proc.stderr + proc.stdout

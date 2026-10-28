@@ -158,11 +158,14 @@ class GptJudge:
         max_retries: int = 5,
         timeout_s: float = 120.0,
         max_response_chars: int = 60000,
+        max_failure_fraction: float = 0.05,
         **kwargs: Any,
     ) -> Leaderboard:
         weights = {"w_relevance": w_relevance, "w_usefulness": w_usefulness}
         if min(weights.values()) < 0 or sum(weights.values()) <= 0:
             raise ValueError(f"judge weights must be non-negative and not all zero, got {weights}")
+        if not 0.0 <= max_failure_fraction <= 1.0:
+            raise ValueError(f"max_failure_fraction must be in [0, 1], got {max_failure_fraction}")
 
         # Topic files can list a request twice (e.g. one per collection); the first wins.
         topics: Dict[str, Request] = {}
@@ -213,18 +216,39 @@ class GptJudge:
             print(f"[GptJudge] scored {len(missing)} missing run/topic report(s) as empty",
                   file=sys.stderr)
 
-        results = asyncio.run(_ask_gpt(
+        results, failed = asyncio.run(_ask_gpt(
             jobs, llm_config, params, max_concurrency, max_retries, timeout_s,
-        )) if jobs else []
+        )) if jobs else ([], {})
+        _check_failures(failed, len(jobs), max_failure_fraction)
+        failed_reports = []
         for run_id, topic_id, i in job_for:
-            builder.add(run_id=run_id, topic_id=topic_id,
-                        values=combine(results[i], w_relevance, w_usefulness))
+            grades = results[i]
+            if grades is None:
+                # Scored like an empty report, so a failed call cannot lift a run's mean
+                failed_reports.append((run_id, topic_id, failed[i]))
+                builder.add(run_id=run_id, topic_id=topic_id, values=empty_measures())
+            else:
+                builder.add(run_id=run_id, topic_id=topic_id,
+                            values=combine(grades, w_relevance, w_usefulness))
+        if failed_reports:
+            # Ids and failure kinds only: model output and error messages can echo the prompt
+            print(f"[GptJudge] {len(failed_reports)} of {len(jobs)} response(s) got no valid grades "
+                  f"after a retry and were scored 0.0 (run, topic, reason):", file=sys.stderr)
+            for run_id, topic_id, reason in failed_reports:
+                print(f"[GptJudge]   {run_id}\t{topic_id}\t{reason}", file=sys.stderr)
 
         return builder.build(expected_topic_ids=expected_topic_ids, on_missing="fix_aggregate")
 
 
+# Failure kinds that mean the whole run is misconfigured, not that one answer was bad
+_FATAL = {"AuthenticationError", "PermissionDeniedError"}
+
+
 async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: Mapping[str, Any],
-                   max_concurrency: int, max_retries: int, timeout_s: float) -> List[Dict[str, int]]:
+                   max_concurrency: int, max_retries: int, timeout_s: float
+                   ) -> Tuple[List[Optional[Dict[str, int]]], Dict[int, str]]:
+    """Grades per job (None where the call failed) and the failure reason per failed job index.
+    An answer without valid grades is asked once more before it counts as failed."""
     results: List[Optional[Dict[str, int]]] = [None] * len(jobs)
     pending: List[int] = []
     for i, (key, _) in enumerate(jobs):
@@ -234,7 +258,7 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
         else:
             pending.append(i)
 
-    failures: Counter = Counter()
+    failed: Dict[int, str] = {}
     if pending:
         semaphore = asyncio.Semaphore(max_concurrency)
         progress = tqdm(total=len(pending), desc="GPT judge", unit="resp")
@@ -248,7 +272,7 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
             timeout=timeout_s,
         ) as client:
 
-            async def one(i: int) -> None:
+            async def one(i: int, track: bool) -> None:
                 key, messages = jobs[i]
                 request: Dict[str, Any] = {"model": llm_config.model, "messages": messages,
                                            "temperature": params["temperature"],
@@ -260,35 +284,51 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
                 try:
                     async with semaphore:
                         completion = await client.chat.completions.create(**request)
+                    choice = completion.choices[0]
                     # content is None when a reasoning model spends all of max_tokens thinking
-                    grades = parse_grades(completion.choices[0].message.content)
+                    grades = parse_grades(choice.message.content)
                     if grades is None:
-                        failures["UnparseableAnswer"] += 1
+                        # finish_reason says why ("length": out of tokens) without echoing the answer
+                        failed[i] = f"UnparseableAnswer(finish_reason={choice.finish_reason})"
                         return
                 except Exception as exc:  # report the type only: messages can echo the prompt
-                    failures[type(exc).__name__] += 1
+                    failed[i] = type(exc).__name__
                     return
                 finally:
-                    progress.update(1)
+                    if track:
+                        progress.update(1)
+                failed.pop(i, None)
                 results[i] = grades
                 path = _cache_path(llm_config, key)
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(grades), encoding="utf-8")
 
-            await asyncio.gather(*(one(i) for i in pending))
+            await asyncio.gather(*(one(i, True) for i in pending))
+            # One more try for answers that came back but had no valid grades. Auth and network
+            # errors were already retried by the SDK or will not change.
+            again = [i for i, reason in failed.items() if reason.startswith("UnparseableAnswer")]
+            if again and not (set(failed.values()) & _FATAL):
+                await asyncio.gather(*(one(i, False) for i in again))
         progress.close()
+    return results, failed
 
-    if failures:
-        hint = ""
-        if failures.keys() & {"AuthenticationError", "PermissionDeniedError"}:
-            hint = (" Authentication failed: Vertex AI access tokens expire after 1 hour, so "
-                    "refresh OPENAI_API_KEY.")
-        elif failures.get("UnparseableAnswer"):
-            hint = (" Some answers had no valid grades: a reasoning model may have run out of "
-                    "max_tokens while thinking (raise it), or try json_mode.")
+
+def _check_failures(failed: Mapping[int, str], total: int, max_fraction: float) -> None:
+    """Stop the run when the failures say something is wrong with the setup, not one answer."""
+    if not failed:
+        return
+    kinds = Counter(reason.split("(")[0] for reason in failed.values())
+    hint = ""
+    if kinds.keys() & _FATAL:
+        hint = (" Authentication failed: Vertex AI access tokens expire after 1 hour, so "
+                "refresh OPENAI_API_KEY.")
+    elif kinds.get("UnparseableAnswer"):
+        hint = (" Some answers had no valid grades: a reasoning model may have run out of "
+                "max_tokens while thinking (raise it), or try json_mode.")
+    if kinds.keys() & _FATAL or len(failed) > max_fraction * total:
         raise RuntimeError(
-            f"{sum(failures.values())} of {len(jobs)} GPT calls failed ({dict(failures)}).{hint} "
+            f"{len(failed)} of {total} GPT calls failed ({dict(kinds)}), more than the "
+            f"{max_fraction:.0%} allowed (max_failure_fraction).{hint} "
             "Answers already received are cached; fix the endpoint/key and re-run to resume."
         )
-    return [r for r in results if r is not None]

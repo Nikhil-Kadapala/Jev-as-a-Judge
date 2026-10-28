@@ -39,6 +39,11 @@ Things to know:
 
 - **Tokens expire after 1 hour.** A long run can hit `AuthenticationError`; the judge then stops and
   names it. Answers already received are cached, so refresh `OPENAI_API_KEY` and re-run to resume.
+- **A few unparseable answers do not stop the run.** An answer with no valid grades is asked once
+  more; if it still has none it scores 0.0 like an empty report, and stderr lists its run, topic and
+  the reason (`UnparseableAnswer(finish_reason=length)` means the model ran out of `max_tokens`).
+  The run stops only when more than `max_failure_fraction` (default 5%) of the calls fail, or on an
+  authentication error. Set it to 0 to fail on the first failure.
 - **gpt-oss reasons before answering**, and the reasoning tokens count against `max_tokens`. If
   you see `UnparseableAnswer`, raise `max_tokens` (default 4096).
 - The Vertex model page lists thinking controls as unsupported for this MaaS model, so
@@ -50,5 +55,5 @@ Things to know:
 
 All in `workflow.yml` under `judge_settings` (override one-off with `-J key=value`):
 `w_relevance`, `w_usefulness`, `temperature`, `max_tokens`, `reasoning_effort`, `json_mode`,
-`max_concurrency`, `max_retries`, `timeout_s`, `max_response_chars`. Variants: `base`,
+`max_concurrency`, `max_retries`, `timeout_s`, `max_response_chars`, `max_failure_fraction`. Variants: `base`,
 `relevance-only`, `high-effort`.
