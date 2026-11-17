@@ -82,8 +82,8 @@ export function LeaderboardView({ job }: { job: JobResult }) {
                 </th>
               ))}
               {other && (
-                <th scope="col" className="py-2 pl-2 pr-4 text-right font-medium" title={`Rank in the ${other} pipeline`}>
-                  vs {other === "pooled" ? "pooled" : "base"}
+                <th scope="col" className="py-2 pl-2 pr-4 text-right font-medium" title={`Each run's rank in the ${other} pipeline, and how far it moves there`}>
+                  Rank in {other === "pooled" ? "pooled" : "base"}
                 </th>
               )}
             </tr>
@@ -92,7 +92,8 @@ export function LeaderboardView({ job }: { job: JobResult }) {
             {order.map((run, i) => {
               const all = rows.get(pairKey(run, "all")) ?? {};
               const otherRank = other ? ranks[other].indexOf(run) : -1;
-              const shift = otherRank >= 0 ? otherRank - i : 0;
+              // positive: the run ranks higher (a smaller rank number) in the other pipeline
+              const moved = otherRank >= 0 ? i - otherRank : 0;
               const isOpen = open.has(run);
               return (
                 <Fragment key={run}>
@@ -128,7 +129,22 @@ export function LeaderboardView({ job }: { job: JobResult }) {
                     ))}
                     {other && (
                       <td className="py-2 pl-2 pr-4 text-right tabular-nums text-graphite">
-                        {otherRank < 0 ? "–" : shift === 0 ? "same" : shift > 0 ? `↑${shift}` : `↓${-shift}`}
+                        {otherRank < 0 ? (
+                          "–"
+                        ) : (
+                          <span
+                            title={
+                              moved === 0
+                                ? `Same rank in ${other}`
+                                : `${Math.abs(moved)} place${Math.abs(moved) > 1 ? "s" : ""} ${moved > 0 ? "higher" : "lower"} in ${other}`
+                            }
+                          >
+                            <span className="text-ink">#{otherRank + 1}</span>{" "}
+                            <span className={moved === 0 ? "" : pen(other!).text}>
+                              {moved === 0 ? "=" : moved > 0 ? `↑${moved}` : `↓${-moved}`}
+                            </span>
+                          </span>
+                        )}
                       </td>
                     )}
                   </tr>
