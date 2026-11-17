@@ -277,3 +277,29 @@ def test_zero_failure_fraction_restores_fail_fast(tmp_path):
         stub.shutdown()
     assert proc.returncode != 0
     assert "UnparseableAnswer" in proc.stderr + proc.stdout
+
+
+# ---- opt-in trace (trace_dir) -----------------------------------------------------------------
+
+
+def test_trace_records_request_and_raw_completion_without_changing_scores(tmp_path):
+    stub = _StubVertex('{"relevance": 3, "usefulness": 2}')
+    trace_dir = tmp_path / "trace"
+    try:
+        assert _run(stub, tmp_path / "plain").returncode == 0
+        assert _run(stub, tmp_path / "traced", "-J", f"trace_dir={trace_dir}",
+                    cache=False).returncode == 0
+    finally:
+        stub.shutdown()
+    assert not list((tmp_path / "plain").rglob("*.trace.jsonl"))
+    assert _eval_rows(tmp_path / "plain") == _eval_rows(tmp_path / "traced")
+    lines = (trace_dir / "gpt_judge.trace.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in lines]
+    called = [r for r in records if r["note"] is None]
+    assert called
+    for r in called:
+        assert r["request"]["model"] == MODEL
+        assert r["request"]["messages"][0]["role"] == "system"
+        assert r["raw"]["choices"][0]["message"]["content"] == '{"relevance": 3, "usefulness": 2}'
+        assert r["parsed"] == {"relevance": 3, "usefulness": 2}
+        assert r["cache_hit"] is False and r["failure"] is None

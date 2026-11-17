@@ -167,12 +167,12 @@ def _env(stub: _StubJev, **extra):
     return env
 
 
-def _run(stub: _StubJev, tmp_path: Path, **extra_env):
+def _run(stub: _StubJev, tmp_path: Path, *extra: str, **extra_env):
     env = _env(stub, CACHE_DIR=str(tmp_path / "cache"), **extra_env)
     return subprocess.run(
         [sys.executable, "-m", "autojudge_base.cli", "run", "--workflow", str(WORKFLOW),
          "--rag-responses", str(KIDDIE_RESPONSES), "--rag-topics", str(KIDDIE_TOPICS),
-         "--limit-topics", "2", "--out-dir", str(tmp_path / "out")],
+         "--limit-topics", "2", "--out-dir", str(tmp_path / "out"), *extra],
         cwd=REPO, env=env, capture_output=True, text=True, timeout=300,
     )
 
@@ -404,3 +404,50 @@ def test_nuggets_setting_without_a_bank_fails_clearly(tmp_path):
     assert proc.returncode != 0
     assert "no nugget banks were supplied" in proc.stderr
     assert stub.hits == 0
+
+
+# ---- opt-in trace (trace_dir) -----------------------------------------------------------------
+
+
+def _trace_lines(path: Path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_trace_is_off_by_default_and_does_not_change_scores_or_cache_keys(tmp_path):
+    stub = _StubJev()
+    try:
+        assert _run(stub, tmp_path / "plain").returncode == 0
+        plain_keys = {p.name for p in (tmp_path / "plain" / "cache").rglob("*.json")}
+        trace_dir = tmp_path / "trace"
+        proc = _run(stub, tmp_path / "traced", "-J", f"trace_dir={trace_dir}")
+        assert proc.returncode == 0, proc.stderr[-2000:]
+    finally:
+        stub.shutdown()
+    assert not list((tmp_path / "plain").rglob("*.trace.jsonl"))
+    assert _leaderboard(tmp_path / "plain") == _leaderboard(tmp_path / "traced")
+    assert {p.name for p in (tmp_path / "traced" / "cache").rglob("*.json")} == plain_keys
+
+    records = _trace_lines(trace_dir / "jev.trace.jsonl")
+    assert len(records) == 4 * 2                       # one per kiddie run x topic
+    called = [r for r in records if r["note"] is None]
+    assert called and all(r["cache_hit"] is False and r["failure"] is None for r in called)
+    assert {r["cache_key"] + ".json" for r in called} <= plain_keys
+    first = called[0]
+    assert set(first["request"]) == {"state", "questions"}
+    assert set(first["raw"]["answers"]) == set(first["request"]["questions"])
+    assert first["parsed"]["needs"] == [0.75] * len(first["parsed"]["needs"])
+
+
+def test_trace_marks_cache_hits_without_a_raw_answer(tmp_path):
+    stub = _StubJev()
+    try:
+        assert _run(stub, tmp_path).returncode == 0
+        hits = stub.hits
+        (tmp_path / "out").rename(tmp_path / "out1")
+        assert _run(stub, tmp_path, "-J", f"trace_dir={tmp_path / 'trace'}").returncode == 0
+        assert stub.hits == hits
+    finally:
+        stub.shutdown()
+    called = [r for r in _trace_lines(tmp_path / "trace" / "jev.trace.jsonl") if r["note"] is None]
+    assert called and all(r["cache_hit"] is True and r["raw"] is None and r["parsed"]
+                          for r in called)
