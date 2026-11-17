@@ -63,8 +63,13 @@ Jev runs never see the `OPENAI_*` variables, so a GPT model name is never sent t
 
 Each job is written to `webapp/.runs/<job id>/` (gitignored). The folder holds `input/` (the
 sampled responses and topics, verbatim) and one folder per pipeline with the runner's normal outputs,
-`trace/` and `run.log`. **Reuse cached answers** uses `webapp/.runs/_cache`. Answers served from
-the cache keep only their parsed values, so they show no raw response.
+`trace/` and `run.log`.
+
+**Reuse cached answers** is on by default. All jobs share one prompt cache in
+`webapp/.runs/_cache`, so a response judged before costs no model call. The judges' cache keeps only
+parsed values, so the playground also keeps each fresh raw answer under the same cache key
+(`_cache/raw/`) and shows it on later cache hits. Turn reuse off to force fresh calls; those are
+not cached.
 
 Job folders and traces contain response text. Treat them like the dataset they came from.
 

@@ -45,7 +45,7 @@ class JobRequest(BaseModel):
     judge: str
     dataset: str
     seed: int | None = Field(default=None, ge=1, le=2**31 - 1)
-    use_cache: bool = False
+    use_cache: bool = True
 
 
 @app.get("/api/judges")

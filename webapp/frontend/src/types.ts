@@ -86,6 +86,7 @@ export interface TraceRecord {
   parsed: Record<string, unknown> | null;
   failure: string | null;
   note: string | null;
+  raw_from_cache?: boolean;
 }
 
 export interface Sentence {

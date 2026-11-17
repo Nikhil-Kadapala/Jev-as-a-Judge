@@ -48,7 +48,7 @@ function callStatus(t: TraceRecord | undefined) {
   if (!t) return "no trace";
   if (t.note) return t.note;
   if (t.failure) return `call failed: ${t.failure}`;
-  return t.cache_hit ? "answer from cache" : "fresh call";
+  return t.cache_hit ? "answer from cache, no model call" : "fresh model call";
 }
 
 function PipelineDetail({ job, sample, pkey }: { job: JobResult; sample: SampleItem; pkey: string }) {
@@ -113,13 +113,17 @@ function PipelineDetail({ job, sample, pkey }: { job: JobResult; sample: SampleI
           </Disclosure>
         )}
         {trace && !trace.note && (
-          <Disclosure level={2} title="Raw model response" aside={trace.raw ? undefined : "not recorded"}>
+          <Disclosure
+            level={2}
+            title="Raw model response"
+            aside={!trace.raw ? "not recorded" : trace.raw_from_cache ? "kept from an earlier call" : undefined}
+          >
             {trace.raw ? (
               <JsonTree value={trace.raw} />
             ) : (
               <p className="text-sm text-graphite">
                 {trace.cache_hit
-                  ? "This answer came from the prompt cache, which keeps only the parsed values below. Run again without reusing cached answers to see the raw response."
+                  ? "This answer was cached before the playground kept raw answers, so only the parsed values below exist. Run once without reusing cached answers to record it."
                   : "No response was received."}
               </p>
             )}

@@ -12,7 +12,7 @@ type Form = { judge: string; dataset: string; seed: string; useCache: boolean };
 export default function App() {
   const [judges, setJudges] = useState<JudgeInfo[]>([]);
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
-  const [form, setForm] = useState<Form>({ judge: "jev", dataset: "kiddie", seed: "", useCache: false });
+  const [form, setForm] = useState<Form>({ judge: "jev", dataset: "kiddie", seed: "", useCache: true });
   const [job, setJob] = useState<JobSummary | null>(null);
   const [result, setResult] = useState<JobResult | null>(null);
   const [error, setError] = useState<string | null>(null);

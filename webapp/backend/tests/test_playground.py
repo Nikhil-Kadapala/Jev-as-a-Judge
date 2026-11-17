@@ -195,3 +195,41 @@ def test_api_rejects_unknown_and_unconfigured(monkeypatch, tmp_path):
         assert client.post("/api/jobs", json={"judge": "nope", "dataset": "kiddie"}).status_code == 404
         r = client.post("/api/jobs", json={"judge": "gpt-oss-120b", "dataset": "kiddie"})
         assert r.status_code == 400 and "OPENAI_BASE_URL" in r.json()["detail"]
+
+
+def _run_job(client, **body):
+    job = client.post("/api/jobs", json=body).json()
+    client.get(f"/api/jobs/{job['id']}/events")          # streams until "finished"
+    return client.get(f"/api/jobs/{job['id']}").json()
+
+
+def test_a_repeated_sample_is_served_from_the_cache_with_its_raw_answer(stub_jev):
+    from fastapi.testclient import TestClient
+
+    from webapp.backend.api import app
+
+    with TestClient(app) as client:
+        first = _run_job(client, judge="jev", dataset="kiddie", seed=9)   # use_cache defaults on
+        hits = stub_jev.hits
+        second = _run_job(client, judge="jev", dataset="kiddie", seed=9)
+
+    assert first["use_cache"] and first["status"] == "done" and second["status"] == "done"
+    assert stub_jev.hits == hits, "the repeat made model calls"
+    for key in ("base", "pooled"):
+        assert second["results"][key]["leaderboard"]["rows"] == first["results"][key]["leaderboard"]["rows"]
+        called = [t for t in second["results"][key]["trace"] if t["note"] is None]
+        assert called and all(t["cache_hit"] and t["raw_from_cache"] for t in called)
+        fresh = {t["cache_key"]: t["raw"] for t in first["results"][key]["trace"] if t["raw"]}
+        assert all(t["raw"] == fresh[t["cache_key"]] for t in called)
+
+
+def test_without_the_cache_every_call_is_fresh_and_nothing_is_kept(stub_jev):
+    from fastapi.testclient import TestClient
+
+    from webapp.backend.api import app
+
+    with TestClient(app) as client:
+        res = _run_job(client, judge="jev", dataset="kiddie", seed=9, use_cache=False)
+    assert res["status"] == "done"
+    assert all(t["cache_hit"] is False for t in res["results"]["base"]["trace"] if t["note"] is None)
+    assert not (jobs.cache_dir() / "raw").exists()

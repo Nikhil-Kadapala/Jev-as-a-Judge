@@ -87,7 +87,7 @@ export function ControlSentence(p: Props) {
             onChange={(e) => p.onChange({ useCache: e.target.checked })}
             className="accent-[var(--color-cobalt)]"
           />
-          Reuse cached answers (cached answers have no raw response to show)
+          Reuse cached answers (no model call for a response judged before)
         </label>
       </div>
 
