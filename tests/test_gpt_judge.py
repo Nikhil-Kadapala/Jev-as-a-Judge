@@ -303,3 +303,22 @@ def test_trace_records_request_and_raw_completion_without_changing_scores(tmp_pa
         assert r["raw"]["choices"][0]["message"]["content"] == '{"relevance": 3, "usefulness": 2}'
         assert r["parsed"] == {"relevance": 3, "usefulness": 2}
         assert r["cache_hit"] is False and r["failure"] is None
+
+
+def test_the_cache_keeps_the_raw_completion_for_later_cache_hits(tmp_path):
+    stub = _StubVertex('{"relevance": 1, "usefulness": 2}')
+    try:
+        assert _run(stub, tmp_path).returncode == 0
+        hits = stub.hits
+        (tmp_path / "out").rename(tmp_path / "out1")
+        assert _run(stub, tmp_path, "-J", f"trace_dir={tmp_path / 'trace'}").returncode == 0
+    finally:
+        stub.shutdown()
+    assert stub.hits == hits
+    records = [json.loads(line) for line in
+               (tmp_path / "trace" / "gpt_judge.trace.jsonl").read_text().splitlines()]
+    called = [r for r in records if r["note"] is None]
+    assert called and all(r["cache_hit"] for r in called)
+    for r in called:
+        assert r["raw"]["choices"][0]["message"]["content"] == '{"relevance": 1, "usefulness": 2}'
+        assert (tmp_path / "cache" / "gpt_judge" / f"{r['cache_key']}.raw.json").is_file()

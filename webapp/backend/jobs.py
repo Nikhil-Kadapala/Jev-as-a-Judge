@@ -35,12 +35,6 @@ def cache_dir() -> Path:
     return RUNS_DIR / "_cache"
 
 
-def _raw_path(trace_name: str, key: str) -> Path:
-    """The raw model answer kept beside a cached answer. The judges' cache holds only parsed
-    values, so the playground keeps the raw answer itself, keyed by the same cache key."""
-    return cache_dir() / "raw" / trace_name / f"{key}.json"
-
-
 @dataclass
 class PipelineState:
     key: str
@@ -148,23 +142,11 @@ async def _run_one(job: Job, judge: JudgeDef, pipeline: Pipeline, state: Pipelin
                            env, progress, verbose_errors=job.dataset in ds.UNRESTRICTED)
         state.status = "done"
         state.done = state.total
-        if job.use_cache:
-            await asyncio.to_thread(_keep_raw, job, judge.trace_name, pipeline.key)
     except RuntimeError as exc:
         state.status, state.error = "error", str(exc)
     state.finished = time.time()
     job.emit("pipeline", key=state.key, status=state.status, done=state.done, total=state.total,
              error=state.error)
-
-
-def _keep_raw(job: Job, trace_name: str, pipeline_key: str) -> None:
-    """Store each fresh raw answer under its cache key, so a later cache hit can still show it."""
-    for record in _read_trace(job, pipeline_key):
-        if record.get("raw") is not None and record.get("cache_key"):
-            path = _raw_path(trace_name, record["cache_key"])
-            if not path.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(record["raw"]), encoding="utf-8")
 
 
 def _save(job: Job) -> None:
@@ -196,19 +178,7 @@ def _leaderboard(path: Path) -> dict[str, Any]:
 
 
 def _trace(job: Job, pipeline_key: str) -> list[dict[str, Any]]:
-    """The judge's trace, with the kept raw answer filled in for answers served from the cache."""
-    records = _read_trace(job, pipeline_key)
-    trace_name = JUDGES[job.judge].trace_name
-    for record in records:
-        if record.get("raw") is None and record.get("cache_hit") and record.get("cache_key"):
-            path = _raw_path(trace_name, record["cache_key"])
-            if path.is_file():
-                record["raw"] = json.loads(path.read_text(encoding="utf-8"))
-                record["raw_from_cache"] = True
-    return records
-
-
-def _read_trace(job: Job, pipeline_key: str) -> list[dict[str, Any]]:
+    """The judge's trace. On a cache hit the judge fills `raw` from its cached `<key>.raw.json`."""
     files = sorted((job.dir / pipeline_key / "trace").glob("*.trace.jsonl"))
     if not files:
         return []

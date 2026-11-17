@@ -34,7 +34,7 @@ from tqdm import tqdm
 from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
 from typesafe_sdk.constants import API_KEY_ENV, DEFAULT_MODEL, DEFAULT_MODEL_ENV
 
-from .._trace import Trace
+from .._trace import Trace, read_raw, write_raw
 from .._trace import dump as _trace_dump
 from .._trace import record as trace_record
 from .rubric import (
@@ -260,6 +260,7 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
             results[i] = json.loads(path.read_text(encoding="utf-8"))
             if trace is not None:
                 trace.cache_hit[i] = True
+                trace.raw[i] = read_raw(path)
         else:
             pending.append(i)
             if trace is not None:
@@ -280,8 +281,9 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                 try:
                     async with semaphore:
                         response = await client.system_one(state, questions)
+                    full = _trace_dump(response)
                     if trace is not None:
-                        trace.raw[i] = _trace_dump(response)
+                        trace.raw[i] = full
                     raw = {
                         "relevance": response.scores["relevance"].score,
                         "usefulness": response.scores["usefulness"].score,
@@ -299,6 +301,7 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(raw), encoding="utf-8")
+                    write_raw(path, full)
 
             await asyncio.gather(*(one(i, asyncio.Semaphore(max_concurrency), True) for i in pending))
             progress.close()

@@ -66,10 +66,11 @@ sampled responses and topics, verbatim) and one folder per pipeline with the run
 `trace/` and `run.log`.
 
 **Reuse cached answers** is on by default. All jobs share one prompt cache in
-`webapp/.runs/_cache`, so a response judged before costs no model call. The judges' cache keeps only
-parsed values, so the playground also keeps each fresh raw answer under the same cache key
-(`_cache/raw/`) and shows it on later cache hits. Turn reuse off to force fresh calls; those are
-not cached.
+`webapp/.runs/_cache`, so a response judged before costs no model call. Under `jev/` and
+`gpt_judge/`, beside each cached answer `<key>.json`, the judges also keep the model's full response as
+`<key>.raw.json`, so a cache hit still shows its raw answer. That is the judges' own cache format, so
+`auto-judge run` with `CACHE_DIR` keeps raw answers too. Turn reuse off to force fresh calls; those
+are not cached.
 
 Job folders and traces contain response text. Treat them like the dataset they came from.
 

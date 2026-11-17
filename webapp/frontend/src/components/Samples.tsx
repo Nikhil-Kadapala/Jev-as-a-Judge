@@ -116,14 +116,14 @@ function PipelineDetail({ job, sample, pkey }: { job: JobResult; sample: SampleI
           <Disclosure
             level={2}
             title="Raw model response"
-            aside={!trace.raw ? "not recorded" : trace.raw_from_cache ? "kept from an earlier call" : undefined}
+            aside={!trace.raw ? "not recorded" : trace.cache_hit ? "cached from an earlier call" : undefined}
           >
             {trace.raw ? (
               <JsonTree value={trace.raw} />
             ) : (
               <p className="text-sm text-graphite">
                 {trace.cache_hit
-                  ? "This answer was cached before the playground kept raw answers, so only the parsed values below exist. Run once without reusing cached answers to record it."
+                  ? "This answer was cached before the judges kept raw answers, so only the parsed values below exist. Run once without reusing cached answers to record it."
                   : "No response was received."}
               </p>
             )}

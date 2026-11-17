@@ -218,7 +218,7 @@ def test_a_repeated_sample_is_served_from_the_cache_with_its_raw_answer(stub_jev
     for key in ("base", "pooled"):
         assert second["results"][key]["leaderboard"]["rows"] == first["results"][key]["leaderboard"]["rows"]
         called = [t for t in second["results"][key]["trace"] if t["note"] is None]
-        assert called and all(t["cache_hit"] and t["raw_from_cache"] for t in called)
+        assert called and all(t["cache_hit"] and t["raw"] for t in called)
         fresh = {t["cache_key"]: t["raw"] for t in first["results"][key]["trace"] if t["raw"]}
         assert all(t["raw"] == fresh[t["cache_key"]] for t in called)
 
@@ -232,4 +232,4 @@ def test_without_the_cache_every_call_is_fresh_and_nothing_is_kept(stub_jev):
         res = _run_job(client, judge="jev", dataset="kiddie", seed=9, use_cache=False)
     assert res["status"] == "done"
     assert all(t["cache_hit"] is False for t in res["results"]["base"]["trace"] if t["note"] is None)
-    assert not (jobs.cache_dir() / "raw").exists()
+    assert not jobs.cache_dir().exists()

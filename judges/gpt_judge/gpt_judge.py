@@ -33,7 +33,7 @@ from autojudge_base import (
 from openai import AsyncOpenAI
 from tqdm import tqdm
 
-from .._trace import Trace
+from .._trace import Trace, read_raw, write_raw
 from .._trace import dump as _trace_dump
 from .._trace import record as trace_record
 
@@ -283,12 +283,15 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
     pending: List[int] = []
     for i, (key, _) in enumerate(jobs):
         path = _cache_path(llm_config, key)
-        if path is not None and path.exists():
+        hit = path is not None and path.exists()
+        if hit:
             results[i] = json.loads(path.read_text(encoding="utf-8"))
         else:
             pending.append(i)
         if trace is not None:
-            trace.cache_hit[i] = i not in pending
+            trace.cache_hit[i] = hit
+            if hit:
+                trace.raw[i] = read_raw(path)
 
     failed: Dict[int, str] = {}
     if pending:
@@ -316,8 +319,9 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
                 try:
                     async with semaphore:
                         completion = await client.chat.completions.create(**request)
+                    full = _trace_dump(completion)
                     if trace is not None:
-                        trace.raw[i] = _trace_dump(completion)
+                        trace.raw[i] = full
                     choice = completion.choices[0]
                     # content is None when a reasoning model spends all of max_tokens thinking
                     grades = parse_grades(choice.message.content)
@@ -337,6 +341,7 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(grades), encoding="utf-8")
+                    write_raw(path, full)
 
             await asyncio.gather(*(one(i, True) for i in pending))
             # One more try for answers that came back but had no valid grades. Auth and network

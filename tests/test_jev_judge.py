@@ -417,7 +417,8 @@ def test_trace_is_off_by_default_and_does_not_change_scores_or_cache_keys(tmp_pa
     stub = _StubJev()
     try:
         assert _run(stub, tmp_path / "plain").returncode == 0
-        plain_keys = {p.name for p in (tmp_path / "plain" / "cache").rglob("*.json")}
+        plain_keys = {p.name for p in (tmp_path / "plain" / "cache").rglob("*.json")
+                      if not p.name.endswith(".raw.json")}
         trace_dir = tmp_path / "trace"
         proc = _run(stub, tmp_path / "traced", "-J", f"trace_dir={trace_dir}")
         assert proc.returncode == 0, proc.stderr[-2000:]
@@ -425,7 +426,8 @@ def test_trace_is_off_by_default_and_does_not_change_scores_or_cache_keys(tmp_pa
         stub.shutdown()
     assert not list((tmp_path / "plain").rglob("*.trace.jsonl"))
     assert _leaderboard(tmp_path / "plain") == _leaderboard(tmp_path / "traced")
-    assert {p.name for p in (tmp_path / "traced" / "cache").rglob("*.json")} == plain_keys
+    assert {p.name for p in (tmp_path / "traced" / "cache").rglob("*.json")
+            if not p.name.endswith(".raw.json")} == plain_keys
 
     records = _trace_lines(trace_dir / "jev.trace.jsonl")
     assert len(records) == 4 * 2                       # one per kiddie run x topic
@@ -438,16 +440,39 @@ def test_trace_is_off_by_default_and_does_not_change_scores_or_cache_keys(tmp_pa
     assert first["parsed"]["needs"] == [0.75] * len(first["parsed"]["needs"])
 
 
-def test_trace_marks_cache_hits_without_a_raw_answer(tmp_path):
+def test_the_cache_keeps_raw_answers_and_a_cache_hit_traces_them(tmp_path):
     stub = _StubJev()
     try:
-        assert _run(stub, tmp_path).returncode == 0
+        assert _run(stub, tmp_path).returncode == 0          # tracing off: raw is still cached
         hits = stub.hits
+        cache = tmp_path / "cache" / "jev"
+        parsed = sorted(p for p in cache.glob("*.json") if not p.name.endswith(".raw.json"))
+        assert parsed and all(p.with_suffix(".raw.json").is_file() for p in parsed)
         (tmp_path / "out").rename(tmp_path / "out1")
         assert _run(stub, tmp_path, "-J", f"trace_dir={tmp_path / 'trace'}").returncode == 0
         assert stub.hits == hits
     finally:
         stub.shutdown()
     called = [r for r in _trace_lines(tmp_path / "trace" / "jev.trace.jsonl") if r["note"] is None]
-    assert called and all(r["cache_hit"] is True and r["raw"] is None and r["parsed"]
-                          for r in called)
+    assert called and all(r["cache_hit"] is True and r["parsed"] for r in called)
+    for r in called:
+        assert r["raw"] == json.loads((cache / f"{r['cache_key']}.raw.json").read_text())
+        assert set(r["raw"]["answers"]) == set(r["request"]["questions"])
+
+
+def test_a_cache_without_raw_answers_still_replays(tmp_path):
+    stub = _StubJev()
+    try:
+        assert _run(stub, tmp_path).returncode == 0
+        hits = stub.hits
+        for p in (tmp_path / "cache").rglob("*.raw.json"):   # a cache from before raw was kept
+            p.unlink()
+        before = _leaderboard(tmp_path)
+        (tmp_path / "out").rename(tmp_path / "out1")
+        assert _run(stub, tmp_path, "-J", f"trace_dir={tmp_path / 'trace'}").returncode == 0
+        assert stub.hits == hits
+    finally:
+        stub.shutdown()
+    assert _leaderboard(tmp_path) == before
+    called = [r for r in _trace_lines(tmp_path / "trace" / "jev.trace.jsonl") if r["note"] is None]
+    assert called and all(r["cache_hit"] and r["raw"] is None for r in called)
