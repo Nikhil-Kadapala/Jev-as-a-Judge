@@ -148,18 +148,15 @@ export function Samples({ job }: { job: JobResult }) {
 
   return (
     <section aria-labelledby="samples-title" className="mt-12 pb-24">
-      <h2 id="samples-title" className="font-display text-2xl font-semibold">
+      <h2
+        id="samples-title"
+        className="max-w-[40ch] font-display text-[clamp(1.6rem,3.4vw,2.25rem)] font-semibold leading-tight tracking-tight text-balance"
+      >
         {job.samples.length} answers to topic {job.topic}
+        {job.topic_title && <> : {job.topic_title}</>}
       </h2>
-      {job.topic_title && (
-        <p className="mt-1 max-w-[60ch] font-display text-xl text-ink">{job.topic_title}</p>
-      )}
-      <p className="mt-2 max-w-[75ch] text-sm text-graphite">
-        Open an answer to read it and to see, for each pipeline, the scores, the request sent to the
-        model and the model's raw answer.
-      </p>
 
-      <ul className="mt-4 rounded-lg border border-rule bg-sheet">
+      <ul className="mt-5 rounded-lg border border-rule bg-sheet">
         {job.samples.map((s) => (
           <li key={pairKey(s.run_id, s.topic_id)} className="border-b border-rule last:border-0">
             <LazyDetails
