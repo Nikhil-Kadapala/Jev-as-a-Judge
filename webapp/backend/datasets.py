@@ -74,6 +74,7 @@ class Sample:
     window: list[str]                      # topic ids samples could come from, in file order
     pool_size: int                         # (run, topic) responses inside the window
     topic: str | None = None               # the one topic every sampled response answers
+    topic_title: str | None = None         # its title, when the topics file gives one
     short: bool = False                    # fewer than SAMPLE_SIZE runs answered any topic
     entries: list[PoolEntry] = field(default_factory=list)
 
@@ -195,7 +196,9 @@ def draw(name: str, seed: int | None = None, k: int = SAMPLE_SIZE) -> Sample:
     runs = by_topic[topic]
     entries = rng.sample(runs, k) if full else list(runs)
     entries.sort(key=lambda e: e.run_id)
-    return Sample(seed, name, window, pool_size, topic, short=not full, entries=entries)
+    title = next((t.title for t in window_topics(d) if t.request_id == topic), None)
+    return Sample(seed, name, window, pool_size, topic, (title or "").strip() or None,
+                  short=not full, entries=entries)
 
 
 def write_inputs(sample: Sample, input_dir: Path) -> tuple[Path, Path]:

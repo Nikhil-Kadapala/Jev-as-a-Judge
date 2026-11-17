@@ -151,8 +151,10 @@ export function Samples({ job }: { job: JobResult }) {
       <h2 id="samples-title" className="font-display text-2xl font-semibold">
         {job.samples.length} answers to topic {job.topic}
       </h2>
+      {job.topic_title && (
+        <p className="mt-1 max-w-[60ch] font-display text-xl text-ink">{job.topic_title}</p>
+      )}
       <p className="mt-2 max-w-[75ch] text-sm text-graphite">
-        {job.samples[0]?.topic.title && <>“{job.samples[0].topic.title}”. </>}
         Open an answer to read it and to see, for each pipeline, the scores, the request sent to the
         model and the model's raw answer.
       </p>

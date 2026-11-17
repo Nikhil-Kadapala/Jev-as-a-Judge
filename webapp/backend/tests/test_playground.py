@@ -61,6 +61,7 @@ def test_window_is_the_first_ten_topic_lines_in_file_order(synthetic):
 def test_a_sample_is_one_window_topic_answered_by_ten_distinct_runs(synthetic):
     a = ds.draw("synthetic", seed=7)
     assert not a.short and a.topic in a.window
+    assert a.topic_title == f"Title {a.topic}"
     assert len(a.entries) == ds.SAMPLE_SIZE
     assert {e.topic_id for e in a.entries} == {a.topic}
     assert len({e.run_id for e in a.entries}) == ds.SAMPLE_SIZE
@@ -186,6 +187,7 @@ def test_api_runs_a_jev_job_end_to_end(stub_jev):
     assert res["status"] == "done", res["error"]
     assert res["seed"] == 5 and res["short"] and len(res["samples"]) == 4   # kiddie: 4 runs
     assert {x["topic_id"] for x in res["samples"]} == {res["topic"]}
+    assert res["topic_title"] == res["samples"][0]["topic"]["title"]
     for key in ("base", "pooled"):
         board = res["results"][key]["leaderboard"]
         assert board["file"] == ("base" if key == "base" else "nuggets") + ".eval.txt"

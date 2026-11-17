@@ -1,7 +1,7 @@
 import { Fragment, useMemo, useState } from "react";
 
 import { api } from "../api";
-import { fmt, indexRows, measureOrder, overallMeasure, pairKey, pen, rankRuns, shortMeasure } from "../lib";
+import { fmt, indexRows, measureOrder, overallMeasure, pairKey, pen, rankRuns, shortMeasure, topicName } from "../lib";
 import type { JobResult } from "../types";
 
 /** The judge's own leaderboard (its *.eval.txt), one tab per pipeline. Nothing is re-aggregated:
@@ -64,7 +64,7 @@ export function LeaderboardView({ job }: { job: JobResult }) {
       </div>
       <p className="mt-2 max-w-[75ch] text-sm text-graphite">
         Exactly what the judge wrote to <code className="font-mono text-[13px]">{lb.file}</code>.
-        Every run here answered topic {job.topic}, so each run's mean is its score on that topic.{" "}
+        Every run here answered {topicName(job.topic, job.topic_title)}, so each run's mean is its score on that topic.{" "}
         <a className={`${pen(active).text} underline underline-offset-4`} href={api.evalUrl(job.id, active)}>
           Download {lb.file}
         </a>

@@ -38,7 +38,7 @@ export default function App() {
       );
     es.addEventListener("sampled", (e) => {
       const d = JSON.parse((e as MessageEvent).data);
-      setJob((j) => j && { ...j, status: "running", sampled: d.sampled, window: d.window, pool_size: d.pool_size, topic: d.topic, short: d.short });
+      setJob((j) => j && { ...j, status: "running", sampled: d.sampled, window: d.window, pool_size: d.pool_size, topic: d.topic, topic_title: d.topic_title, short: d.short });
     });
     es.addEventListener("pipeline", (e) => {
       const d = JSON.parse((e as MessageEvent).data);

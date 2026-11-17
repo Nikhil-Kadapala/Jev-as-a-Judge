@@ -1,4 +1,4 @@
-import { pen } from "../lib";
+import { pen, topicName } from "../lib";
 import type { JobSummary } from "../types";
 
 /** Sampling, then each pipeline: a real sequence, so it is numbered. */
@@ -10,7 +10,7 @@ export function Progress({ job }: { job: JobSummary }) {
       title: "Draw the sample",
       status: sampled ? "done" : job.status === "error" ? "error" : "running",
       detail: sampled
-        ? `${job.sampled.length} runs on topic ${job.topic}, seed ${job.seed}${job.short ? " (fewer than 10 runs answered it)" : ""}`
+        ? `${job.sampled.length} runs on ${topicName(job.topic, job.topic_title)}, seed ${job.seed}${job.short ? " (fewer than 10 runs answered it)" : ""}`
         : "reading run files",
       done: sampled ? 1 : 0,
       total: 1,

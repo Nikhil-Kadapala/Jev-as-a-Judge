@@ -62,6 +62,7 @@ class Job:
     window: list[str] = field(default_factory=list)
     pool_size: int = 0
     topic: str | None = None
+    topic_title: str | None = None
     short: bool = False
     sampled: list[dict[str, str]] = field(default_factory=list)
     pipelines: list[PipelineState] = field(default_factory=list)
@@ -77,7 +78,7 @@ class Job:
             "id": self.id, "judge": self.judge, "dataset": self.dataset, "seed": self.seed,
             "use_cache": self.use_cache, "created": self.created, "status": self.status,
             "error": self.error, "window": self.window, "pool_size": self.pool_size,
-            "topic": self.topic, "short": self.short,
+            "topic": self.topic, "topic_title": self.topic_title, "short": self.short,
             "sampled": self.sampled, "pipelines": [asdict(p) for p in self.pipelines],
         }
 
@@ -106,7 +107,7 @@ async def _run(job: Job, judge: JudgeDef) -> None:
     try:
         sample = await asyncio.to_thread(ds.draw, job.dataset, job.seed)
         job.window, job.pool_size = sample.window, sample.pool_size
-        job.topic, job.short = sample.topic, sample.short
+        job.topic, job.topic_title, job.short = sample.topic, sample.topic_title, sample.short
         job.sampled = [{"run_id": e.run_id, "topic_id": e.topic_id} for e in sample.entries]
         if not sample.entries:
             raise RuntimeError("no responses in the sampling window")
@@ -114,7 +115,7 @@ async def _run(job: Job, judge: JudgeDef) -> None:
             ds.write_inputs, sample, job.dir / "input")
         job.status = "running"
         job.emit("sampled", sampled=job.sampled, window=job.window, pool_size=job.pool_size,
-                 topic=job.topic, short=job.short)
+                 topic=job.topic, topic_title=job.topic_title, short=job.short)
         _save(job)
 
         async with _RUNNING:

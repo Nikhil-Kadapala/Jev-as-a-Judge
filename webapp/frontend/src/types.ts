@@ -56,6 +56,7 @@ export interface JobSummary {
   window: string[];
   pool_size: number;
   topic: string | null;
+  topic_title: string | null;
   short: boolean;
   sampled: Pair[];
   pipelines: PipelineState[];

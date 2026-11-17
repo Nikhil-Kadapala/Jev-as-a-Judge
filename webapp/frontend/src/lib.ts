@@ -82,3 +82,7 @@ export function coverageItems(t: TraceRecord): CoverageItem[] {
     return { id, label, kind, answers: accepted, probability };
   });
 }
+
+/** "topic 42, “Title”" or just "topic 42" when the topics file gives no title. */
+export const topicName = (id: string | null, title?: string | null) =>
+  title ? `topic ${id}, “${title}”` : `topic ${id}`;
