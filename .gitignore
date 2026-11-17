@@ -17,3 +17,10 @@ results/
 
 # uv lockfile (the Dockerfile installs from pyproject.toml)
 uv.lock
+
+# Judge Playground (webapp/): job folders hold sampled responses and traces; local secrets
+/webapp/.runs/
+/webapp/.env
+/webapp/frontend/node_modules/
+/webapp/frontend/dist/
+/webapp/frontend/tsconfig.tsbuildinfo

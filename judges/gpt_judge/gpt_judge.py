@@ -33,6 +33,10 @@ from autojudge_base import (
 from openai import AsyncOpenAI
 from tqdm import tqdm
 
+from .._trace import Trace, read_raw, write_raw
+from .._trace import dump as _trace_dump
+from .._trace import record as trace_record
+
 GPT_SPEC = LeaderboardSpec(measures=(
     MeasureSpec("GPT_RELEVANCE", description="How directly the response answers what the request "
                 "asks for, from the judge's 0-3 grade scaled to 0.0-1.0 (higher is better)"),
@@ -159,6 +163,7 @@ class GptJudge:
         timeout_s: float = 120.0,
         max_response_chars: int = 60000,
         max_failure_fraction: float = 0.05,
+        trace_dir: Optional[str] = None,   # opt-in: write each request + raw answer (see _trace.py)
         **kwargs: Any,
     ) -> Leaderboard:
         weights = {"w_relevance": w_relevance, "w_usefulness": w_usefulness}
@@ -186,6 +191,7 @@ class GptJudge:
         scored: Set[Tuple[str, str]] = set()
         run_ids: Set[str] = set()
         skipped = 0
+        empty: List[Tuple[str, str]] = []
         for report in reports:
             run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
             topic = topics.get(topic_id)
@@ -198,6 +204,7 @@ class GptJudge:
             if not text:
                 # Empty report: bottom grade, never drop the topic
                 builder.add(run_id=run_id, topic_id=topic_id, values=empty_measures())
+                empty.append((run_id, topic_id))
                 continue
             messages = build_messages(topic, text[:max_response_chars])
             job_for.append((run_id, topic_id, len(jobs)))
@@ -216,9 +223,15 @@ class GptJudge:
             print(f"[GptJudge] scored {len(missing)} missing run/topic report(s) as empty",
                   file=sys.stderr)
 
+        trace = Trace() if trace_dir else None
         results, failed = asyncio.run(_ask_gpt(
-            jobs, llm_config, params, max_concurrency, max_retries, timeout_s,
+            jobs, llm_config, params, max_concurrency, max_retries, timeout_s, trace,
         )) if jobs else ([], {})
+        if trace is not None and trace_dir:
+            trace.failure.update(failed)
+            trace.write(trace_dir, "gpt_judge",
+                        _trace_records(jobs, job_for, empty, results, trace, llm_config.model,
+                                       params))
         _check_failures(failed, len(jobs), max_failure_fraction)
         failed_reports = []
         for run_id, topic_id, i in job_for:
@@ -240,23 +253,45 @@ class GptJudge:
         return builder.build(expected_topic_ids=expected_topic_ids, on_missing="fix_aggregate")
 
 
+def _trace_records(jobs: Sequence[_Job], job_for: Sequence[Tuple[str, str, int]],
+                   empty: Sequence[Tuple[str, str]], results: Sequence[Optional[Dict[str, int]]],
+                   trace: Trace, model: Optional[str], params: Mapping[str, Any]
+                   ) -> List[Dict[str, Any]]:
+    """One trace record per scored report, in job order, then the empty reports (no call made)."""
+    records = []
+    for run_id, topic_id, i in job_for:
+        key, messages = jobs[i]
+        records.append(trace_record(
+            run_id, topic_id, cache_key=key, cache_hit=trace.cache_hit.get(i),
+            request={"model": model, "messages": messages, "params": dict(params)},
+            raw=trace.raw.get(i), parsed=results[i], failure=trace.failure.get(i)))
+    records += [trace_record(r, t, note="empty response: scored 0.0 without a call")
+                for r, t in empty]
+    return records
+
+
 # Failure kinds that mean the whole run is misconfigured, not that one answer was bad
 _FATAL = {"AuthenticationError", "PermissionDeniedError"}
 
 
 async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: Mapping[str, Any],
-                   max_concurrency: int, max_retries: int, timeout_s: float
-                   ) -> Tuple[List[Optional[Dict[str, int]]], Dict[int, str]]:
+                   max_concurrency: int, max_retries: int, timeout_s: float,
+                   trace: Optional[Trace] = None) -> Tuple[List[Optional[Dict[str, int]]], Dict[int, str]]:
     """Grades per job (None where the call failed) and the failure reason per failed job index.
     An answer without valid grades is asked once more before it counts as failed."""
     results: List[Optional[Dict[str, int]]] = [None] * len(jobs)
     pending: List[int] = []
     for i, (key, _) in enumerate(jobs):
         path = _cache_path(llm_config, key)
-        if path is not None and path.exists():
+        hit = path is not None and path.exists()
+        if hit:
             results[i] = json.loads(path.read_text(encoding="utf-8"))
         else:
             pending.append(i)
+        if trace is not None:
+            trace.cache_hit[i] = hit
+            if hit:
+                trace.raw[i] = read_raw(path)
 
     failed: Dict[int, str] = {}
     if pending:
@@ -284,6 +319,9 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
                 try:
                     async with semaphore:
                         completion = await client.chat.completions.create(**request)
+                    full = _trace_dump(completion)
+                    if trace is not None:
+                        trace.raw[i] = full
                     choice = completion.choices[0]
                     # content is None when a reasoning model spends all of max_tokens thinking
                     grades = parse_grades(choice.message.content)
@@ -303,6 +341,7 @@ async def _ask_gpt(jobs: Sequence[_Job], llm_config: LlmConfigProtocol, params: 
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(grades), encoding="utf-8")
+                    write_raw(path, full)
 
             await asyncio.gather(*(one(i, True) for i in pending))
             # One more try for answers that came back but had no valid grades. Auth and network

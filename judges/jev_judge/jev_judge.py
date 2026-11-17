@@ -34,6 +34,9 @@ from tqdm import tqdm
 from typesafe_sdk import AsyncTypeSafeClient, RetryPolicy
 from typesafe_sdk.constants import API_KEY_ENV, DEFAULT_MODEL, DEFAULT_MODEL_ENV
 
+from .._trace import Trace, read_raw, write_raw
+from .._trace import dump as _trace_dump
+from .._trace import record as trace_record
 from .rubric import (
     Nugget,
     build_nugget_questions,
@@ -88,6 +91,7 @@ class JevJudge:
         max_nuggets: int = 80,
         max_concurrency: int = 32,
         max_response_chars: int = 60000,
+        trace_dir: Optional[str] = None,   # opt-in: write each request + raw answer (see _trace.py)
         **kwargs: Any,
     ) -> Leaderboard:
         weights = {"relevance": w_relevance, "usefulness": w_usefulness, "coverage": w_coverage}
@@ -115,6 +119,7 @@ class JevJudge:
         run_ids: Set[str] = set()
         skipped = 0
         without_bank: Set[str] = set()
+        empty: List[Tuple[str, str]] = []
         for report in reports:
             run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
             topic = topics.get(topic_id)
@@ -127,6 +132,7 @@ class JevJudge:
             if not text:
                 # Empty report: bottom grade, never drop the topic
                 builder.add(run_id=run_id, topic_id=topic_id, values=empty_measures())
+                empty.append((run_id, topic_id))
                 continue
             needs = request_needs(topic.problem_statement, topic.title, topic.background, max_needs)
             state = build_state(topic.title, topic.background, topic.problem_statement,
@@ -157,11 +163,34 @@ class JevJudge:
             print(f"[JevJudge] scored {len(missing)} missing run/topic report(s) as empty",
                   file=sys.stderr)
 
-        results = asyncio.run(_ask_jev(jobs, llm_config, max_concurrency)) if jobs else []
+        trace = Trace() if trace_dir else None
+        results: List[Dict[str, Any]] = []
+        try:
+            results = asyncio.run(_ask_jev(jobs, llm_config, max_concurrency, trace)) if jobs else []
+        finally:
+            if trace is not None and trace_dir:
+                trace.write(trace_dir, "jev", _trace_records(jobs, job_for, empty, results, trace))
         for run_id, topic_id, i in job_for:
             builder.add(run_id=run_id, topic_id=topic_id, values=combine(results[i], weights))
 
         return builder.build(expected_topic_ids=expected_topic_ids, on_missing="fix_aggregate")
+
+
+def _trace_records(jobs: Sequence[_Job], job_for: Sequence[Tuple[str, str, int]],
+                   empty: Sequence[Tuple[str, str]], results: Sequence[Dict[str, Any]],
+                   trace: Trace) -> List[Dict[str, Any]]:
+    """One trace record per scored report, in job order, then the empty reports (no call made)."""
+    records = []
+    for run_id, topic_id, i in job_for:
+        key, state, questions = jobs[i]
+        request = {"state": state, "questions": {k: _trace_dump(q) for k, q in questions.items()}}
+        records.append(trace_record(
+            run_id, topic_id, cache_key=key, cache_hit=trace.cache_hit.get(i), request=request,
+            raw=trace.raw.get(i), parsed=results[i] if i < len(results) else None,
+            failure=trace.failure.get(i)))
+    records += [trace_record(r, t, note="empty response: scored 0.0 without a call")
+                for r, t in empty]
+    return records
 
 
 def _api_key(llm_config: LlmConfigProtocol) -> Optional[str]:
@@ -222,15 +251,20 @@ def _cache_path(llm_config: LlmConfigProtocol, key: str) -> Optional[Path]:
 
 
 async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
-                   max_concurrency: int) -> List[Dict[str, Any]]:
+                   max_concurrency: int, trace: Optional[Trace] = None) -> List[Dict[str, Any]]:
     results: List[Optional[Dict[str, Any]]] = [None] * len(jobs)
     pending: List[int] = []
     for i, (key, _, _) in enumerate(jobs):
         path = _cache_path(llm_config, key)
         if path is not None and path.exists():
             results[i] = json.loads(path.read_text(encoding="utf-8"))
+            if trace is not None:
+                trace.cache_hit[i] = True
+                trace.raw[i] = read_raw(path)
         else:
             pending.append(i)
+            if trace is not None:
+                trace.cache_hit[i] = False
 
     failures: Dict[int, str] = {}
     if pending:
@@ -247,6 +281,9 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                 try:
                     async with semaphore:
                         response = await client.system_one(state, questions)
+                    full = _trace_dump(response)
+                    if trace is not None:
+                        trace.raw[i] = full
                     raw = {
                         "relevance": response.scores["relevance"].score,
                         "usefulness": response.scores["usefulness"].score,
@@ -264,6 +301,7 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                 if path is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(json.dumps(raw), encoding="utf-8")
+                    write_raw(path, full)
 
             await asyncio.gather(*(one(i, asyncio.Semaphore(max_concurrency), True) for i in pending))
             progress.close()
@@ -273,6 +311,8 @@ async def _ask_jev(jobs: Sequence[_Job], llm_config: LlmConfigProtocol,
                 retry_semaphore = asyncio.Semaphore(4)
                 await asyncio.gather(*(one(i, retry_semaphore, False) for i in list(failures)))
 
+    if trace is not None:
+        trace.failure.update(failures)
     if failures:
         raise RuntimeError(
             f"{len(failures)} of {len(jobs)} Jev calls failed ({dict(Counter(failures.values()))}). "

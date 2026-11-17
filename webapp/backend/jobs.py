@@ -1,0 +1,240 @@
+"""A playground job: draw the sample, run the judge's pipelines, collect what they wrote.
+
+Job folder (webapp/.runs/<id>/, gitignored):
+    input/responses/sample.jsonl   the 10 sampled responses, verbatim
+    input/topics.jsonl             their topics, verbatim, in topics-file order
+    <pipeline>/                    the --out-dir of `auto-judge run` (eval.txt, config.yml, ...)
+    <pipeline>/trace/              the judge's opt-in trace (request + raw answer per response)
+    <pipeline>/run.log             the run's stderr
+    job.json                       job metadata
+
+The leaderboard returned is the judge's own *.eval.txt, row for row; nothing is re-aggregated here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+from autojudge_base import Report, load_report
+
+from . import datasets as ds
+from .pipeline import JUDGES, JudgeDef, Pipeline, judge_env, run_pipeline
+
+RUNS_DIR = ds.REPO / "webapp" / ".runs"
+
+
+def cache_dir() -> Path:
+    """The prompt cache shared by every job (CACHE_DIR for the judges)."""
+    return RUNS_DIR / "_cache"
+
+
+@dataclass
+class PipelineState:
+    key: str
+    label: str
+    variant: str
+    status: str = "pending"          # pending | running | done | error
+    done: int = 0
+    total: int = 0
+    no_call: int = 0                 # answered without a model call (cached or empty response)
+    error: str | None = None
+    started: float | None = None
+    finished: float | None = None
+
+
+@dataclass
+class Job:
+    id: str
+    judge: str
+    dataset: str
+    seed: int
+    use_cache: bool
+    created: float
+    status: str = "sampling"         # sampling | running | done | error
+    error: str | None = None
+    window: list[str] = field(default_factory=list)
+    pool_size: int = 0
+    topic: str | None = None
+    topic_title: str | None = None
+    short: bool = False
+    sampled: list[dict[str, str]] = field(default_factory=list)
+    pipelines: list[PipelineState] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+
+    @property
+    def dir(self) -> Path:
+        return RUNS_DIR / self.id
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "id": self.id, "judge": self.judge, "dataset": self.dataset, "seed": self.seed,
+            "use_cache": self.use_cache, "created": self.created, "status": self.status,
+            "error": self.error, "window": self.window, "pool_size": self.pool_size,
+            "topic": self.topic, "topic_title": self.topic_title, "short": self.short,
+            "sampled": self.sampled, "pipelines": [asdict(p) for p in self.pipelines],
+        }
+
+    def emit(self, kind: str, **data: Any) -> None:
+        self.events.append({"seq": len(self.events), "kind": kind, "time": time.time(), **data})
+        self.changed.set()
+
+
+JOBS: dict[str, Job] = {}
+_RUNNING = asyncio.Semaphore(2)     # at most two jobs call the model endpoints at once
+
+
+def create_job(judge_key: str, dataset: str, seed: int | None, use_cache: bool) -> Job:
+    judge = JUDGES[judge_key]
+    ds.get_dataset(dataset)           # KeyError for an unknown dataset
+    job_id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3)
+    seed = seed if seed is not None else secrets.randbelow(99_999) + 1   # short enough to note down
+    job = Job(job_id, judge_key, dataset, seed, use_cache, time.time(),
+              pipelines=[PipelineState(p.key, p.label, p.variant) for p in judge.pipelines])
+    JOBS[job_id] = job
+    asyncio.get_running_loop().create_task(_run(job, judge))
+    return job
+
+
+async def _run(job: Job, judge: JudgeDef) -> None:
+    try:
+        sample = await asyncio.to_thread(ds.draw, job.dataset, job.seed)
+        job.window, job.pool_size = sample.window, sample.pool_size
+        job.topic, job.topic_title, job.short = sample.topic, sample.topic_title, sample.short
+        job.sampled = [{"run_id": e.run_id, "topic_id": e.topic_id} for e in sample.entries]
+        if not sample.entries:
+            raise RuntimeError("no responses in the sampling window")
+        responses_dir, topics_file = await asyncio.to_thread(
+            ds.write_inputs, sample, job.dir / "input")
+        job.status = "running"
+        job.emit("sampled", sampled=job.sampled, window=job.window, pool_size=job.pool_size,
+                 topic=job.topic, topic_title=job.topic_title, short=job.short)
+        _save(job)
+
+        async with _RUNNING:
+            env = await judge_env(judge, cache_dir() if job.use_cache else None)
+            await asyncio.gather(*(
+                _run_one(job, judge, p, state, responses_dir, topics_file, env)
+                for p, state in zip(judge.pipelines, job.pipelines)))
+        failed = [p for p in job.pipelines if p.status == "error"]
+        job.status = "error" if len(failed) == len(job.pipelines) else "done"
+        if failed:
+            job.error = "; ".join(f"{p.key}: {p.error}" for p in failed)
+    except Exception as exc:          # surfaced to the UI; type only outside kiddie
+        job.status = "error"
+        job.error = str(exc) if job.dataset in ds.UNRESTRICTED or isinstance(exc, RuntimeError) \
+            else type(exc).__name__
+    job.emit("finished", status=job.status, error=job.error)
+    _save(job)
+
+
+async def _run_one(job: Job, judge: JudgeDef, pipeline: Pipeline, state: PipelineState,
+                   responses_dir: Path, topics_file: Path, env: dict[str, str]) -> None:
+    state.status, state.started, state.total = "running", time.time(), len(job.sampled)
+    job.emit("pipeline", key=state.key, status=state.status, done=0, total=state.total)
+
+    async def progress(done: int, calls: int) -> None:
+        # the judge's progress bar counts only model calls; the rest need none
+        state.no_call = max(0, state.total - calls)
+        state.done = state.no_call + done
+        job.emit("progress", key=state.key, done=state.done, total=state.total,
+                 no_call=state.no_call)
+
+    try:
+        await run_pipeline(judge, pipeline, responses_dir, topics_file, job.dir / pipeline.key,
+                           env, progress, verbose_errors=job.dataset in ds.UNRESTRICTED)
+        state.status = "done"
+        if state.done == 0:          # no progress bar at all: every answer came without a call
+            state.no_call = state.total
+        state.done = state.total
+    except RuntimeError as exc:
+        state.status, state.error = "error", str(exc)
+    state.finished = time.time()
+    job.emit("pipeline", key=state.key, status=state.status, done=state.done, total=state.total,
+             no_call=state.no_call, error=state.error)
+
+
+def _save(job: Job) -> None:
+    job.dir.mkdir(parents=True, exist_ok=True)
+    (job.dir / "job.json").write_text(json.dumps(job.summary(), indent=2), encoding="utf-8")
+
+
+# ---- results ----------------------------------------------------------------------------------
+
+
+def eval_file(job: Job, pipeline_key: str) -> Path | None:
+    files = sorted((job.dir / pipeline_key).glob("*.eval.txt"))
+    return files[0] if files else None
+
+
+def _leaderboard(path: Path) -> dict[str, Any]:
+    """The judge's *.eval.txt (ir_measures: run topic measure value) and its measures.yml."""
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            rows.append({"run_id": parts[0], "topic_id": parts[1], "measure": parts[2],
+                         "value": float(parts[3])})
+    measures = []
+    spec = path.with_suffix(".measures.yml")
+    if spec.is_file():
+        measures = (yaml.safe_load(spec.read_text(encoding="utf-8")) or {}).get("measures", [])
+    return {"file": path.name, "rows": rows, "measures": measures}
+
+
+def _trace(job: Job, pipeline_key: str) -> list[dict[str, Any]]:
+    """The judge's trace. On a cache hit the judge fills `raw` from its cached `<key>.raw.json`."""
+    files = sorted((job.dir / pipeline_key / "trace").glob("*.trace.jsonl"))
+    if not files:
+        return []
+    return [json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines()
+            if line.strip()]
+
+
+def _sentences(report: Report) -> list[dict[str, Any]]:
+    out = []
+    for s in report.responses or []:
+        citations = getattr(s, "citations", None) or []
+        out.append({"text": getattr(s, "text", "") or "",
+                    "citations": [c if isinstance(c, (str, int)) else str(c) for c in citations]})
+    return out
+
+
+def result(job: Job) -> dict[str, Any]:
+    """Everything the UI shows for a finished (or running) job."""
+    data = job.summary()
+    data["judge_info"] = {"label": JUDGES[job.judge].label, "note": JUDGES[job.judge].note}
+    sample_file = job.dir / "input" / "responses" / "sample.jsonl"
+    topics_file = job.dir / "input" / "topics.jsonl"
+    topics: dict[str, dict[str, Any]] = {}
+    if topics_file.is_file():
+        for line in topics_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                t = json.loads(line)
+                tid = str(t.get("request_id") or t.get("topic_id"))
+                topics[tid] = {"title": t.get("title"), "background": t.get("background"),
+                               "problem_statement": t.get("problem_statement")}
+    samples = []
+    if sample_file.is_file():
+        for report in load_report(sample_file):
+            run_id, topic_id = report.metadata.run_id, report.metadata.topic_id
+            samples.append({"run_id": run_id, "topic_id": topic_id,
+                            "topic": topics.get(topic_id, {}), "sentences": _sentences(report)})
+    data["samples"] = samples
+
+    pipelines = {}
+    for p in job.pipelines:
+        path = eval_file(job, p.key)
+        pipelines[p.key] = {
+            "leaderboard": _leaderboard(path) if path else None,
+            "trace": _trace(job, p.key),
+        }
+    data["results"] = pipelines
+    return data
