@@ -1,0 +1,72 @@
+@import "tailwindcss";
+
+/* Marking-sheet palette: cool paper, ink, and one pen per pipeline (base = cobalt, pooled = plum). */
+@theme {
+  --color-paper: #eef1f4;
+  --color-sheet: #f8f9fb;
+  --color-ink: #18202a;
+  --color-graphite: #5a6575;
+  --color-rule: #cbd3dd;
+  --color-cobalt: #2c49d1;
+  --color-plum: #9c3a83;
+  --color-alarm: #b3361f;
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Public Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-paper: #151a22;
+    --color-sheet: #1c222c;
+    --color-ink: #e6eaf0;
+    --color-graphite: #9aa5b4;
+    --color-rule: #333c49;
+    --color-cobalt: #7d93ff;
+    --color-plum: #e07cc4;
+    --color-alarm: #ff8a70;
+  }
+}
+
+html {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-cobalt);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+/* The control sentence: inline selects that read as underlined blanks on a form. */
+.blank {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid currentColor;
+  font: inherit;
+  color: var(--color-cobalt);
+  padding: 0 1.4rem 0 0.1rem;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 0.65rem) 55%, calc(100% - 0.35rem) 55%;
+  background-size: 0.3rem 0.3rem;
+  background-repeat: no-repeat;
+  cursor: pointer;
+  field-sizing: content;   /* the blank is as wide as its answer */
+}
+.blank:disabled { color: var(--color-graphite); cursor: not-allowed; }
+.blank option { color: initial; }
+input.blank { background-image: none; padding-right: 0.1rem; cursor: text; }
+
+details > summary { list-style: none; cursor: pointer; }
+details > summary::-webkit-details-marker { display: none; }
+details > summary .chev { transition: transform 150ms ease; display: inline-block; }
+details[open] > summary .chev { transform: rotate(90deg); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
