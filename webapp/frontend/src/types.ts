@@ -23,6 +23,7 @@ export interface DatasetInfo {
   window_topics?: number;
   runs?: number;
   pool_size?: number;
+  full_topics?: number;
 }
 
 export interface PipelineState {
@@ -32,6 +33,7 @@ export interface PipelineState {
   status: "pending" | "running" | "done" | "error";
   done: number;
   total: number;
+  no_call: number;
   error: string | null;
   started: number | null;
   finished: number | null;
@@ -53,6 +55,8 @@ export interface JobSummary {
   error: string | null;
   window: string[];
   pool_size: number;
+  topic: string | null;
+  short: boolean;
   sampled: Pair[];
   pipelines: PipelineState[];
 }

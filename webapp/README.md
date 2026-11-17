@@ -1,7 +1,8 @@
 # Judge Playground
 
 A local web app for watching the judges work. Pick a judge model and a dataset, choose **Judge**,
-and the app draws 10 random responses and runs them through the real judge pipelines. It then shows
+and the app picks one random topic, takes that topic's answers from 10 random runs, and runs them
+through the real judge pipelines. It then shows
 the leaderboard, each response with its topic, and for every pipeline the scores, the request sent to
 the model and the model's raw answer.
 
@@ -13,20 +14,26 @@ the model and the model's raw answer.
 ## What runs
 
 Each pipeline is a plain `auto-judge run --workflow judges/<judge>/workflow.yml --variant <v>` over
-the job's sampled responses and their topics. The leaderboard shown is the judge's own `*.eval.txt`,
-row for row; the app does no aggregation of its own. A run that has no response for one of the
-sampled topics gets 0.0 for it, exactly as in any AutoJudge run. The table labels those rows.
+the job's sampled responses and their topic. The leaderboard shown is the judge's own `*.eval.txt`,
+row for row; the app does no aggregation of its own.
 
 The only addition is `-J trace_dir=...`, an opt-in judge setting (`judges/_trace.py`). It records
 each request and raw model answer, and changes nothing that is sent, scored or cached. It is off by
 default, so submissions are unaffected.
 
-## Sampling window
+## Sampling
 
-On every dataset except `kiddie`, samples come only from the topics on the **first 10 lines of the
+1. Pick one random topic from the window, among the topics answered by at least 10 runs.
+2. Take that topic's answer from 10 random runs that answered it.
+
+Every sampled run has an answer for the only topic the judge is given, so the leaderboard has no
+0.0 fillers for missing (run, topic) pairs: each run's `all` row is its score on that topic. When no
+topic has 10 runs (kiddie has 4), any answered topic is picked and every run that answered it is
+judged. The seed is shown, and you can type it back in to replay the same topic and runs.
+
+**Window:** on every dataset except `kiddie`, topics come only from the **first 10 lines of the
 dataset's topics file**, in that file's order. That is the data-handling policy's window. kiddie is
-synthetic, so every topic can be sampled. The seed is shown, and you can type it back in to replay
-the same sample.
+synthetic, so any of its topics can be picked.
 
 ## Run it
 

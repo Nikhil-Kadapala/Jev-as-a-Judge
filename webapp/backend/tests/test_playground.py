@@ -30,18 +30,21 @@ REPO = ds.REPO
 
 @pytest.fixture
 def synthetic(tmp_path, monkeypatch):
-    """A generated 'restricted' dataset: 14 topic lines (topic t01 listed twice), 3 runs."""
+    """A generated 'restricted' dataset: 14 topic lines (t01 listed twice) and 15 runs. Every run
+    answers every topic except t02 (answered by only 5 runs) and t05 (by none)."""
     topics = tmp_path / "topics.jsonl"
     ids = ["t01", "t02", "t01"] + [f"t{i:02d}" for i in range(3, 14)]
     topics.write_text("".join(json.dumps({"request_id": t, "title": f"Title {t}"}) + "\n"
                               for t in ids))
     runs = tmp_path / "runs"
     runs.mkdir()
-    for r in ("ra", "rb", "rc"):
+    for n in range(15):
+        r = f"r{n:02d}"
+        answered = [t for t in sorted(set(ids)) if t != "t05" and (t != "t02" or n < 5)]
         (runs / r).write_text("".join(json.dumps({
             "metadata": {"team_id": "x", "run_id": r, "topic_id": t},
             "responses": [{"text": f"{r} says something about {t}.", "citations": []}],
-        }) + "\n" for t in sorted(set(ids))))
+        }) + "\n" for t in answered))
     info = ds.DatasetInfo("synthetic", True, runs, topics, windowed=True)
     monkeypatch.setattr(ds, "get_dataset", lambda name: info)
     ds._pool.cache_clear()
@@ -55,17 +58,23 @@ def test_window_is_the_first_ten_topic_lines_in_file_order(synthetic):
     assert window == ["t01", "t02"] + [f"t{i:02d}" for i in range(3, 10)]
 
 
-def test_samples_come_only_from_the_window_and_replay_from_the_seed(synthetic):
+def test_a_sample_is_one_window_topic_answered_by_ten_distinct_runs(synthetic):
     a = ds.draw("synthetic", seed=7)
-    b = ds.draw("synthetic", seed=7)
-    assert a.pool_size == 3 * 9
+    assert not a.short and a.topic in a.window
     assert len(a.entries) == ds.SAMPLE_SIZE
-    assert {e.topic_id for e in a.entries} <= set(a.window)
-    assert [(e.run_id, e.topic_id) for e in a.entries] == [(e.run_id, e.topic_id) for e in b.entries]
-    assert len({(e.run_id, e.topic_id) for e in a.entries}) == ds.SAMPLE_SIZE
+    assert {e.topic_id for e in a.entries} == {a.topic}
+    assert len({e.run_id for e in a.entries}) == ds.SAMPLE_SIZE
+    b = ds.draw("synthetic", seed=7)
+    assert (b.topic, [e.run_id for e in b.entries]) == (a.topic, [e.run_id for e in a.entries])
 
 
-def test_inputs_are_verbatim_lines_with_topics_in_file_order(synthetic, tmp_path):
+def test_topics_with_fewer_than_ten_runs_are_never_picked(synthetic):
+    picked = {ds.draw("synthetic", seed=s).topic for s in range(1, 200)}
+    assert picked == {"t01"} | {f"t{i:02d}" for i in (3, 4, 6, 7, 8, 9)}   # not t02, t05
+    assert ds.dataset_stats("synthetic")["full_topics"] == 7
+
+
+def test_inputs_are_verbatim_lines_and_the_one_topic(synthetic, tmp_path):
     sample = ds.draw("synthetic", seed=3)
     responses_dir, topics_file = ds.write_inputs(sample, tmp_path / "input")
     lines = (responses_dir / "sample.jsonl").read_text().splitlines()
@@ -73,13 +82,17 @@ def test_inputs_are_verbatim_lines_with_topics_in_file_order(synthetic, tmp_path
     source = {line for f in (synthetic.responses).iterdir() for line in f.read_text().splitlines()}
     assert set(lines) <= source
     topic_ids = [json.loads(line)["request_id"] for line in topics_file.read_text().splitlines()]
-    assert topic_ids == [t for t in sample.window if t in {e.topic_id for e in sample.entries}]
+    assert topic_ids == [sample.topic]
 
 
-def test_kiddie_is_unrestricted_and_listed():
+def test_kiddie_has_no_ten_run_topic_so_every_run_is_judged():
     kiddie = ds.get_dataset("kiddie")
     assert kiddie.available and not kiddie.windowed
-    assert ds.dataset_stats("kiddie") == {"window_topics": 5, "runs": 4, "pool_size": 20}
+    assert ds.dataset_stats("kiddie") == {"window_topics": 5, "runs": 4, "pool_size": 20,
+                                          "full_topics": 0}
+    sample = ds.draw("kiddie", seed=4)
+    assert sample.short and len(sample.entries) == 4
+    assert {e.topic_id for e in sample.entries} == {sample.topic}
 
 
 # ---- pipelines --------------------------------------------------------------------------------
@@ -129,7 +142,7 @@ def test_pipeline_leaderboard_is_identical_to_a_plain_cli_run(stub_jev, tmp_path
         assert app_eval.name == cli_eval.name == f"{p.variant}.eval.txt"
         assert app_eval.read_text() == cli_eval.read_text()
         trace = (tmp_path / p.key / "trace" / "jev.trace.jsonl").read_text().splitlines()
-        assert len(trace) == ds.SAMPLE_SIZE
+        assert len(trace) == len(sample.entries)
     assert seen and seen[-1][0] == seen[-1][1]
 
 
@@ -171,13 +184,17 @@ def test_api_runs_a_jev_job_end_to_end(stub_jev):
             time.sleep(0.2)
 
     assert res["status"] == "done", res["error"]
-    assert res["seed"] == 5 and len(res["samples"]) == ds.SAMPLE_SIZE
+    assert res["seed"] == 5 and res["short"] and len(res["samples"]) == 4   # kiddie: 4 runs
+    assert {x["topic_id"] for x in res["samples"]} == {res["topic"]}
     for key in ("base", "pooled"):
         board = res["results"][key]["leaderboard"]
         assert board["file"] == ("base" if key == "base" else "nuggets") + ".eval.txt"
         assert {r["measure"] for r in board["rows"]} >= {"JEV_OVERALL", "JEV_COVERAGE"}
         assert any(r["topic_id"] == "all" for r in board["rows"])
-        assert len([t for t in res["results"][key]["trace"] if t["raw"]]) == ds.SAMPLE_SIZE
+        # one topic, every run answered it: no 0.0 fillers for unsampled pairs
+        assert {(r["run_id"], r["topic_id"]) for r in board["rows"] if r["topic_id"] != "all"} \
+            == {(x["run_id"], x["topic_id"]) for x in res["samples"]}
+        assert len([t for t in res["results"][key]["trace"] if t["raw"]]) == 4
     # pooled asked nugget questions, base asked request-sentence questions
     pooled_q = res["results"]["pooled"]["trace"][0]["request"]["questions"]
     assert any("nugget_question" in json.dumps(q) for q in pooled_q.values())

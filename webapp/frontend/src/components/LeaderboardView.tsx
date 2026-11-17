@@ -64,8 +64,7 @@ export function LeaderboardView({ job }: { job: JobResult }) {
       </div>
       <p className="mt-2 max-w-[75ch] text-sm text-graphite">
         Exactly what the judge wrote to <code className="font-mono text-[13px]">{lb.file}</code>.
-        Each run's mean covers every sampled topic. A run that has no response for a sampled topic
-        gets 0.0 for it, as in any AutoJudge run. Open a run to see its topic rows.{" "}
+        Every run here answered topic {job.topic}, so each run's mean is its score on that topic.{" "}
         <a className={`${pen(active).text} underline underline-offset-4`} href={api.evalUrl(job.id, active)}>
           Download {lb.file}
         </a>
@@ -143,7 +142,7 @@ export function LeaderboardView({ job }: { job: JobResult }) {
                           <td className="px-2 py-1.5 pl-6">
                             topic {t}
                             {!wasSampled && (
-                              <span className="ml-2 text-xs">(not sampled for this run, so the judge scored it 0.0)</span>
+                              <span className="ml-2 text-xs">(not in the sample: the judge never saw this run's answer and scored it 0.0 as missing)</span>
                             )}
                           </td>
                           {measures.map((m) => (

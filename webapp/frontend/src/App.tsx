@@ -38,7 +38,7 @@ export default function App() {
       );
     es.addEventListener("sampled", (e) => {
       const d = JSON.parse((e as MessageEvent).data);
-      setJob((j) => j && { ...j, status: "running", sampled: d.sampled, window: d.window, pool_size: d.pool_size });
+      setJob((j) => j && { ...j, status: "running", sampled: d.sampled, window: d.window, pool_size: d.pool_size, topic: d.topic, short: d.short });
     });
     es.addEventListener("pipeline", (e) => {
       const d = JSON.parse((e as MessageEvent).data);
@@ -47,13 +47,14 @@ export default function App() {
         status: d.status,
         done: d.done,
         total: d.total,
+        no_call: d.no_call ?? 0,
         error: d.error ?? null,
         ...(d.status === "running" ? { started: now } : { finished: now }),
       });
     });
     es.addEventListener("progress", (e) => {
       const d = JSON.parse((e as MessageEvent).data);
-      patchPipeline(d.key, { done: d.done, total: d.total });
+      patchPipeline(d.key, { done: d.done, total: d.total, no_call: d.no_call ?? 0 });
     });
     es.addEventListener("finished", async () => {
       es.close();

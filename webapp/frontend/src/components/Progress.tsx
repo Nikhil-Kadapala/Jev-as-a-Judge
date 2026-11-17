@@ -10,7 +10,7 @@ export function Progress({ job }: { job: JobSummary }) {
       title: "Draw the sample",
       status: sampled ? "done" : job.status === "error" ? "error" : "running",
       detail: sampled
-        ? `${job.sampled.length} of ${job.pool_size} responses, seed ${job.seed}`
+        ? `${job.sampled.length} runs on topic ${job.topic}, seed ${job.seed}${job.short ? " (fewer than 10 runs answered it)" : ""}`
         : "reading run files",
       done: sampled ? 1 : 0,
       total: 1,
@@ -27,7 +27,7 @@ export function Progress({ job }: { job: JobSummary }) {
             ? "waiting"
             : `${p.done} of ${p.total || job.sampled.length} responses judged${
                 p.finished && p.started ? ` in ${(p.finished - p.started).toFixed(1)} s` : ""
-              }`,
+              }${p.no_call ? ` (${p.no_call} without a model call)` : ""}`,
       done: p.done,
       total: p.total || 1,
       color: pen(p.key).bg,

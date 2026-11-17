@@ -5,6 +5,12 @@ app sees exactly the datasets (and the same responses/topics) as the batch runne
 
 Sampling window: on every dataset except kiddie, responses are drawn only from the topics on the
 first WINDOW lines of the topics file, in the file's own order (the data-handling policy's window).
+
+What is drawn: one random window topic, and that topic's responses from SAMPLE_SIZE random runs.
+Every sampled run then has an answer for every topic the judge is given, so the judge's leaderboard
+needs no 0.0 fillers for missing (run, topic) pairs. The topic is chosen among those answered by at
+least SAMPLE_SIZE runs; when no topic is (kiddie has 4 runs), any answered topic is used with all
+of its runs, and the sample is shorter.
 The sampler reads only each response line's metadata ids; it never prints or logs response content.
 """
 
@@ -67,6 +73,8 @@ class Sample:
     dataset: str
     window: list[str]                      # topic ids samples could come from, in file order
     pool_size: int                         # (run, topic) responses inside the window
+    topic: str | None = None               # the one topic every sampled response answers
+    short: bool = False                    # fewer than SAMPLE_SIZE runs answered any topic
     entries: list[PoolEntry] = field(default_factory=list)
 
 
@@ -146,26 +154,48 @@ def _pool(name: str) -> tuple[PoolEntry, ...]:
     return tuple(pool)
 
 
-def dataset_stats(name: str) -> dict[str, Any]:
+def _by_topic(name: str) -> dict[str, list[PoolEntry]]:
+    """Window topic -> one response per run that answered it (the first, in pool order), with the
+    topics in topics-file order."""
+    d = get_dataset(name)
+    by_topic: dict[str, dict[str, PoolEntry]] = {t.request_id: {} for t in window_topics(d)}
+    for e in _pool(name):
+        by_topic[e.topic_id].setdefault(e.run_id, e)
+    return {t: list(runs.values()) for t, runs in by_topic.items()}
+
+
+def dataset_stats(name: str, k: int = SAMPLE_SIZE) -> dict[str, Any]:
     d = get_dataset(name)
     if not d.available:
         return {}
     pool = _pool(name)
+    by_topic = _by_topic(name)
     return {"window_topics": len(window_topics(d)), "runs": len({e.run_id for e in pool}),
-            "pool_size": len(pool)}
+            "pool_size": len(pool),
+            "full_topics": sum(1 for runs in by_topic.values() if len(runs) >= k)}
 
 
 def draw(name: str, seed: int | None = None, k: int = SAMPLE_SIZE) -> Sample:
-    """k random (run, topic) responses from the window, reproducible from the returned seed."""
+    """One random window topic and its responses from k random runs (see the module docstring),
+    reproducible from the returned seed."""
     d = get_dataset(name)
     if not d.available:
         raise ValueError(f"dataset {name} is not available: {d.note}")
     if seed is None:
         seed = random.SystemRandom().randrange(1, 2**31)
-    pool = list(_pool(name))
-    entries = random.Random(seed).sample(pool, min(k, len(pool)))
-    entries.sort(key=lambda e: (e.run_id, e.topic_id))
-    return Sample(seed, name, [t.request_id for t in window_topics(d)], len(pool), entries)
+    rng = random.Random(seed)
+    by_topic = _by_topic(name)
+    full = [t for t, runs in by_topic.items() if len(runs) >= k]
+    answered = [t for t, runs in by_topic.items() if runs]
+    window = [t.request_id for t in window_topics(d)]
+    pool_size = len(_pool(name))
+    if not answered:
+        return Sample(seed, name, window, pool_size)
+    topic = rng.choice(full or answered)
+    runs = by_topic[topic]
+    entries = rng.sample(runs, k) if full else list(runs)
+    entries.sort(key=lambda e: e.run_id)
+    return Sample(seed, name, window, pool_size, topic, short=not full, entries=entries)
 
 
 def write_inputs(sample: Sample, input_dir: Path) -> tuple[Path, Path]:

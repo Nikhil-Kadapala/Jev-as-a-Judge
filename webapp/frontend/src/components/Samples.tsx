@@ -148,10 +148,13 @@ export function Samples({ job }: { job: JobResult }) {
 
   return (
     <section aria-labelledby="samples-title" className="mt-12 pb-24">
-      <h2 id="samples-title" className="font-display text-2xl font-semibold">The 10 sampled responses</h2>
+      <h2 id="samples-title" className="font-display text-2xl font-semibold">
+        {job.samples.length} answers to topic {job.topic}
+      </h2>
       <p className="mt-2 max-w-[75ch] text-sm text-graphite">
-        Open a response to read it with its topic and to see, for each pipeline, the scores, the request
-        sent to the model and the model's raw answer.
+        {job.samples[0]?.topic.title && <>“{job.samples[0].topic.title}”. </>}
+        Open an answer to read it and to see, for each pipeline, the scores, the request sent to the
+        model and the model's raw answer.
       </p>
 
       <ul className="mt-4 rounded-lg border border-rule bg-sheet">
@@ -163,9 +166,9 @@ export function Samples({ job }: { job: JobResult }) {
               <>
                 <span className="chev text-graphite">›</span>
                 <span className="min-w-0">
-                  <span className="block truncate font-medium">{s.topic.title || `Topic ${s.topic_id}`}</span>
-                  <span className="text-xs text-graphite">
-                    run {s.run_id}, topic {s.topic_id}
+                  <span className="block font-medium">run {s.run_id}</span>
+                  <span className="block truncate text-sm text-graphite">
+                    {s.sentences.map((x) => x.text).join(" ").slice(0, 160) || "Empty response"}
                   </span>
                 </span>
                 <span className="col-start-2 grid gap-1 sm:col-start-auto">

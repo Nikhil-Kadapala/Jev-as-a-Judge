@@ -21,7 +21,7 @@ export function ControlSentence(p: Props) {
   return (
     <section aria-label="Run a judge" className="pt-10 pb-6">
       <p className="font-display text-[clamp(1.6rem,4.2vw,2.75rem)] font-semibold leading-[1.35] tracking-tight text-ink">
-        Judge 10 random responses from{" "}
+        Judge 10 random runs on one random topic from{" "}
         <label className="sr-only" htmlFor="dataset">Dataset</label>
         <select
           id="dataset"
@@ -108,8 +108,10 @@ export function ControlSentence(p: Props) {
         {dataset?.available && (
           <p>
             {dataset.windowed
-              ? `Samples come from the first ${dataset.window} topics of the topics file (${dataset.window_topics} topics, ${dataset.pool_size} responses from ${dataset.runs} runs).`
-              : `kiddie is synthetic, so every topic can be sampled (${dataset.pool_size} responses from ${dataset.runs} runs).`}
+              ? `The topic is picked from the first ${dataset.window} topics of the topics file, then 10 of the runs that answered it (${dataset.runs} runs in all).`
+              : `kiddie is synthetic, so any of its ${dataset.window_topics} topics can be picked.`}
+            {dataset.full_topics === 0 &&
+              ` No topic here has 10 runs, so every run that answered the picked topic is judged (${dataset.runs} runs at most).`}
           </p>
         )}
       </div>

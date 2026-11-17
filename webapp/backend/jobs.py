@@ -43,6 +43,7 @@ class PipelineState:
     status: str = "pending"          # pending | running | done | error
     done: int = 0
     total: int = 0
+    no_call: int = 0                 # answered without a model call (cached or empty response)
     error: str | None = None
     started: float | None = None
     finished: float | None = None
@@ -60,6 +61,8 @@ class Job:
     error: str | None = None
     window: list[str] = field(default_factory=list)
     pool_size: int = 0
+    topic: str | None = None
+    short: bool = False
     sampled: list[dict[str, str]] = field(default_factory=list)
     pipelines: list[PipelineState] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list, repr=False)
@@ -74,6 +77,7 @@ class Job:
             "id": self.id, "judge": self.judge, "dataset": self.dataset, "seed": self.seed,
             "use_cache": self.use_cache, "created": self.created, "status": self.status,
             "error": self.error, "window": self.window, "pool_size": self.pool_size,
+            "topic": self.topic, "short": self.short,
             "sampled": self.sampled, "pipelines": [asdict(p) for p in self.pipelines],
         }
 
@@ -102,13 +106,15 @@ async def _run(job: Job, judge: JudgeDef) -> None:
     try:
         sample = await asyncio.to_thread(ds.draw, job.dataset, job.seed)
         job.window, job.pool_size = sample.window, sample.pool_size
+        job.topic, job.short = sample.topic, sample.short
         job.sampled = [{"run_id": e.run_id, "topic_id": e.topic_id} for e in sample.entries]
         if not sample.entries:
             raise RuntimeError("no responses in the sampling window")
         responses_dir, topics_file = await asyncio.to_thread(
             ds.write_inputs, sample, job.dir / "input")
         job.status = "running"
-        job.emit("sampled", sampled=job.sampled, window=job.window, pool_size=job.pool_size)
+        job.emit("sampled", sampled=job.sampled, window=job.window, pool_size=job.pool_size,
+                 topic=job.topic, short=job.short)
         _save(job)
 
         async with _RUNNING:
@@ -133,20 +139,25 @@ async def _run_one(job: Job, judge: JudgeDef, pipeline: Pipeline, state: Pipelin
     state.status, state.started, state.total = "running", time.time(), len(job.sampled)
     job.emit("pipeline", key=state.key, status=state.status, done=0, total=state.total)
 
-    async def progress(done: int, total: int) -> None:
-        state.done, state.total = done, total
-        job.emit("progress", key=state.key, done=done, total=total)
+    async def progress(done: int, calls: int) -> None:
+        # the judge's progress bar counts only model calls; the rest need none
+        state.no_call = max(0, state.total - calls)
+        state.done = state.no_call + done
+        job.emit("progress", key=state.key, done=state.done, total=state.total,
+                 no_call=state.no_call)
 
     try:
         await run_pipeline(judge, pipeline, responses_dir, topics_file, job.dir / pipeline.key,
                            env, progress, verbose_errors=job.dataset in ds.UNRESTRICTED)
         state.status = "done"
+        if state.done == 0:          # no progress bar at all: every answer came without a call
+            state.no_call = state.total
         state.done = state.total
     except RuntimeError as exc:
         state.status, state.error = "error", str(exc)
     state.finished = time.time()
     job.emit("pipeline", key=state.key, status=state.status, done=state.done, total=state.total,
-             error=state.error)
+             no_call=state.no_call, error=state.error)
 
 
 def _save(job: Job) -> None:
