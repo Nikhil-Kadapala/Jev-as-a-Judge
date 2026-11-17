@@ -68,6 +68,18 @@ KIDDIE_RESPONSES = REPO / "data" / "kiddie" / "runs" / "repgen"
 KIDDIE_TOPICS = REPO / "data" / "kiddie" / "topics" / "kiddie-topics.jsonl"
 
 
+def _decoded(body: bytes, encoding) -> bytes:
+    """The request body as sent. The TypeSafe SDK (Jev) zstd-compresses bodies whenever zstd is
+    available, which is always on Python 3.14+, where it is in the standard library."""
+    if encoding != "zstd":
+        return body
+    try:
+        from compression.zstd import decompress
+    except ImportError:
+        from backports.zstd import decompress
+    return decompress(body)
+
+
 class _RecordingEndpoint:
     """Minimal OpenAI-compatible /v1/chat/completions server that logs requests."""
 
@@ -78,7 +90,8 @@ class _RecordingEndpoint:
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = _decoded(self.rfile.read(int(self.headers.get("Content-Length", 0))),
+                                self.headers.get("Content-Encoding"))
                 try:
                     outer.models_seen.add(json.loads(body).get("model"))
                 except Exception:
